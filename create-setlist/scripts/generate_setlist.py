@@ -73,7 +73,11 @@ def pref_half(val):
 #                  非推奨: ブロック数(n_blocks)を変更すると指定がズレて悪化するため、
 #                  可能な限り first/second/early/late 等ブロック数に依存しない
 #                  表現に変換すること。
-PREF_TYPES = ("first", "second", "early", "late", "before", "after", "block")
+#   block_last   = トリ希望（入ったブロックの中で最後の出演順になりたい。
+#                  どのブロックに入るかは問わない）
+#   show_last    = 大トリ希望（セットリスト全体の最後の出演順になりたい）
+PREF_TYPES = ("first", "second", "early", "late", "before", "after", "block",
+              "block_last", "show_last")
 
 def normalize_pref(override, raw_val):
     """--pref-overrides で渡された構造化データを優先し、なければ従来通り
@@ -106,6 +110,8 @@ def pref_label(pref):
         "before": "{}までに出演希望".format(pref.get("time", "?")),
         "after": "{}以降に出演希望".format(pref.get("time", "?")),
         "block": "{}部指定希望".format(pref.get("block", "?")),
+        "block_last": "トリ希望（ブロック内最後）",
+        "show_last": "大トリ希望（全体最後）",
     }.get(t, t)
 
 def build_conflicts(teams):
@@ -163,6 +169,13 @@ def compute_block_boundaries(n, n_blocks):
         boundaries.append(idx)
     return boundaries
 
+def block_last_ranks(n, boundaries):
+    """各ブロックの最後の順位(0-indexed)の集合を返す（block_lastタイプ希望の判定用）。
+    boundaries は compute_block_boundaries の出力（休憩が入る直前の位置）。"""
+    ranks = {b - 1 for b in boundaries if b > 0}
+    ranks.add(n - 1)
+    return ranks
+
 TEAM_INTERVAL_SEC = 30   # チーム間の入りはけ時間
 
 # 優先度順: 1. 掛け持ち間隔 > 2. 曲・アーティストの連続回避 > 3. 希望時間帯
@@ -208,6 +221,10 @@ def pref_contribution(pref, i, n, order, durations, boundaries, break_sec, start
         return PREF_WEIGHT * (1 - i / max(n - 1, 1))
     if t == "late":
         return PREF_WEIGHT * (i / max(n - 1, 1))
+    if t == "show_last":
+        return PREF_WEIGHT if i == n - 1 else 0
+    if t == "block_last":
+        return PREF_WEIGHT if i in block_last_ranks(n, boundaries) else 0
     if t in ("before", "after"):
         est = estimate_start_dt(order, i, durations, boundaries, break_sec, start_dt)
         if est is None:
@@ -439,6 +456,27 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
             objective_terms.append((-1, rank_of_team[i]))
         elif t == "late":
             objective_terms.append((1, rank_of_team[i]))
+        elif t == "show_last":
+            b = model.NewBoolVar("pref_showlast_{}".format(i))
+            model.Add(rank_of_team[i] == n - 1).OnlyEnforceIf(b)
+            model.Add(rank_of_team[i] != n - 1).OnlyEnforceIf(b.Not())
+            objective_terms.append((PREF_WEIGHT, b))
+            if hard_pref:
+                model.Add(rank_of_team[i] == n - 1)
+        elif t == "block_last":
+            valid_ranks = sorted(block_last_ranks(n, boundaries))
+            if valid_ranks:
+                eq_vars = []
+                for r in valid_ranks:
+                    eq = model.NewBoolVar("pref_blocklast_eq_{}_{}".format(i, r))
+                    model.Add(rank_of_team[i] == r).OnlyEnforceIf(eq)
+                    model.Add(rank_of_team[i] != r).OnlyEnforceIf(eq.Not())
+                    eq_vars.append(eq)
+                b = model.NewBoolVar("pref_blocklast_{}".format(i))
+                model.AddMaxEquality(b, eq_vars)
+                objective_terms.append((PREF_WEIGHT, b))
+                if hard_pref:
+                    model.AddAllowedAssignments([rank_of_team[i]], [[r] for r in valid_ranks])
         elif t == "block" and block_lookup is not None:
             blk = pref.get("block", 0) - 1
             if 0 <= blk < n_blocks:
@@ -664,6 +702,7 @@ def build_remarks(ordered, prefs, violations, shared_notes, song_violations, art
     remarks = {name: [] for name in ordered}
     raw_pref_text = raw_pref_text or {}
     block_lookup = block_of_rank(len(ordered), n_blocks) if n_blocks else None
+    last_ranks = block_last_ranks(len(ordered), compute_block_boundaries(len(ordered), n_blocks)) if n_blocks else set()
     actual_starts = {}
     if schedule:
         for e in schedule:
@@ -706,6 +745,13 @@ def build_remarks(ordered, prefs, violations, shared_notes, song_violations, art
             add(name, "{}出演順{}/{}（後半寄り）".format(prefix, i + 1, n), "note")
         elif t == "late" and i < n / 2:
             add(name, "{}出演順{}/{}（前半寄り）".format(prefix, i + 1, n), "note")
+        elif t == "show_last" and i != n - 1:
+            add(name, "{}出演順{}/{}（大トリにならず）".format(prefix, i + 1, n), "note")
+        elif t == "block_last" and i not in last_ranks:
+            actual_block = block_lookup[i] + 1 if block_lookup else None
+            block_local_num = sum(1 for k in range(i + 1) if block_lookup[k] == block_lookup[i]) if block_lookup else i + 1
+            add(name, "{}{}部の{}番目（ブロック内トリにならず）".format(
+                prefix, actual_block if actual_block is not None else "?", block_local_num), "note")
         elif t in ("before", "after"):
             actual_start = actual_starts.get(name)
             if actual_start is None:
@@ -731,6 +777,7 @@ def build_pref_checks(ordered, prefs, raw_pref_text, schedule, n_blocks):
     """「希望時間帯チェック」シート用に、各チームの希望と実際の結果を一覧化する。"""
     n = len(ordered)
     block_lookup = block_of_rank(n, n_blocks) if n_blocks else None
+    last_ranks = block_last_ranks(n, compute_block_boundaries(n, n_blocks)) if n_blocks else set()
     actual_starts = {}
     if schedule:
         for e in schedule:
@@ -755,6 +802,14 @@ def build_pref_checks(ordered, prefs, raw_pref_text, schedule, n_blocks):
         elif t == "late":
             ok = i >= n / 2
             actual = "出演順{}/{}".format(i + 1, n)
+        elif t == "show_last":
+            ok = (i == n - 1)
+            actual = "出演順{}/{}".format(i + 1, n)
+        elif t == "block_last":
+            ok = (i in last_ranks)
+            actual_block = block_lookup[i] + 1 if block_lookup else None
+            block_local_num = sum(1 for k in range(i + 1) if block_lookup[k] == block_lookup[i]) if block_lookup else i + 1
+            actual = "{}部の{}番目".format(actual_block if actual_block is not None else "?", block_local_num)
         elif t == "block" and block_lookup:
             actual_block = block_lookup[i] + 1
             ok = (actual_block == pref.get("block"))
@@ -985,9 +1040,9 @@ def main():
                    help="CP-SATの1回あたり探索時間(秒)。デフォルト60。70チーム超では"
                         "120〜270秒程度確保することを推奨（短いと明らかに悪い解になりやすい）。")
     p.add_argument("--hard-pref", action="store_true",
-                   help="希望時間帯(first/second/before/after/block)をハード制約として先に解を試み、"
-                        "実行不可能な場合のみ自動でソフト制約にフォールバックする。"
-                        "early/lateは連続的な希望のためハード化されない。")
+                   help="希望時間帯(first/second/before/after/block/block_last/show_last)を"
+                        "ハード制約として先に解を試み、実行不可能な場合のみ自動でソフト制約に"
+                        "フォールバックする。early/lateは連続的な希望のためハード化されない。")
     p.add_argument("--hard-min-shared-gap", action="store_true",
                    help="掛け持ち間隔の最低ライン(40分)をハード制約にする。"
                         "実行不可能な場合は自動フォールバックせずCP-SATが解なしを返し、"
