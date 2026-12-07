@@ -179,7 +179,7 @@ def elapsed_gap(ordered, a, b, durations, boundaries=(), break_sec=0):
     if ia > ib: ia, ib = ib, ia
     gap = sum(durations.get(ordered[i], 0) + TEAM_INTERVAL_SEC for i in range(ia, ib))
     # a-b の間にブロックの休憩が挟まる場合、その分の時間も間隔に加算する
-    # （休憩は最低13分は確保される前提で見積もる）
+    # （休憩は最低10分は確保される前提で見積もる）
     crossed = sum(1 for p in boundaries if ia < p <= ib)
     return gap + crossed * break_sec
 
@@ -583,7 +583,7 @@ def round_up_5(dt):
     rem = dt.minute % 5
     return dt if rem == 0 else dt + timedelta(minutes=(5 - rem))
 
-MIN_BREAK_MINUTES = 13
+MIN_BREAK_MINUTES = 10
 
 def next_team_start(prev_start, prev_duration_sec, interval_sec=TEAM_INTERVAL_SEC):
     """次チームの出演開始時刻 = 前チームの開始時刻 + 出演時間 + 入りはけ時間。
@@ -597,8 +597,8 @@ def calc_schedule(blocks, durations, start_time_str):
     for block_idx, block in enumerate(blocks):
         if block_idx > 0:
             break_start = current
-            # 休憩は最低13分確保しつつ、次ブロックの開始は5分刻みに切り上げる
-            # （切り上げ幅は最大4分のため、実際の休憩時間は13〜17分に収まる）
+            # 休憩は最低10分確保しつつ、次ブロックの開始は5分刻みに切り上げる
+            # （切り上げ幅は最大4分のため、実際の休憩時間は10〜14分に収まる）
             break_end = round_up_5(break_start + timedelta(minutes=MIN_BREAK_MINUTES))
             schedule.append({"type":"break","block":block_idx+1,
                 "start":break_start,"end":break_end,
