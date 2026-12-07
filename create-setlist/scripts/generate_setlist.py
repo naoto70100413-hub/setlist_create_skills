@@ -166,7 +166,11 @@ def compute_block_boundaries(n, n_blocks):
 TEAM_INTERVAL_SEC = 30   # チーム間の入りはけ時間
 
 # 優先度順: 1. 掛け持ち間隔 > 2. 曲・アーティストの連続回避 > 3. 希望時間帯
-IDEAL_SHARED_GAP_SEC = 3600   # 基本目標: 1時間
+# 掛け持ち間隔は基本・最低ともに40分（以前は基本1時間だったが、希望時間帯の
+# 反映余地を増やすため目標を40分まで緩和した。IDEALとMINを同値にすることで
+# 「40分を超えて間隔を広げても追加のスコアは付かない」状態になり、その分
+# 希望時間帯(PREF_WEIGHT)の重みが出演順の決定に効きやすくなる）
+IDEAL_SHARED_GAP_SEC = 2400   # 基本目標: 40分
 MIN_SHARED_GAP_SEC   = 2400   # 最低ライン: 40分
 SHARED_WEIGHT         = 200
 MIN_SIMILARITY_GAP    = 2     # 曲・アーティストは最低2組空ける
@@ -179,7 +183,7 @@ def elapsed_gap(ordered, a, b, durations, boundaries=(), break_sec=0):
     if ia > ib: ia, ib = ib, ia
     gap = sum(durations.get(ordered[i], 0) + TEAM_INTERVAL_SEC for i in range(ia, ib))
     # a-b の間にブロックの休憩が挟まる場合、その分の時間も間隔に加算する
-    # （休憩は最低13分は確保される前提で見積もる）
+    # （休憩は最低10分は確保される前提で見積もる）
     crossed = sum(1 for p in boundaries if ia < p <= ib)
     return gap + crossed * break_sec
 
@@ -363,8 +367,8 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
 
     objective_terms = []
 
-    # 1. 掛け持ち間隔（最優先）: 40分未満は強く回避しつつ、1時間到達を目指す。
-    #    さらに「一番厳しいペア」を直接押し上げる項を加え、片方だけ1時間・
+    # 1. 掛け持ち間隔（最優先）: 40分未満は強く回避しつつ、40分到達を目指す。
+    #    さらに「一番厳しいペア」を直接押し上げる項を加え、片方だけ40分に達し
     #    もう片方が極端に短くなる不均衡を避ける。
     gap_vars = []
     for pair in conflicts:
@@ -583,7 +587,7 @@ def round_up_5(dt):
     rem = dt.minute % 5
     return dt if rem == 0 else dt + timedelta(minutes=(5 - rem))
 
-MIN_BREAK_MINUTES = 13
+MIN_BREAK_MINUTES = 10
 
 def next_team_start(prev_start, prev_duration_sec, interval_sec=TEAM_INTERVAL_SEC):
     """次チームの出演開始時刻 = 前チームの開始時刻 + 出演時間 + 入りはけ時間。
@@ -597,8 +601,8 @@ def calc_schedule(blocks, durations, start_time_str):
     for block_idx, block in enumerate(blocks):
         if block_idx > 0:
             break_start = current
-            # 休憩は最低13分確保しつつ、次ブロックの開始は5分刻みに切り上げる
-            # （切り上げ幅は最大4分のため、実際の休憩時間は13〜17分に収まる）
+            # 休憩は最低10分確保しつつ、次ブロックの開始は5分刻みに切り上げる
+            # （切り上げ幅は最大4分のため、実際の休憩時間は10〜14分に収まる）
             break_end = round_up_5(break_start + timedelta(minutes=MIN_BREAK_MINUTES))
             schedule.append({"type":"break","block":block_idx+1,
                 "start":break_start,"end":break_end,
@@ -630,7 +634,9 @@ def check_violations(ordered, durations, conflicts, schedule=None):
     return out
 
 def check_shared_notes(ordered, durations, conflicts, schedule=None):
-    """掛け持ち間隔は最低ライン(40分)は満たすが、目安(1時間)には届いていないペアを抽出する。"""
+    """掛け持ち間隔が最低ライン(40分)は満たすが基本目標には届いていないペアを抽出する。
+    現在は基本目標=最低ラインのため常に空リストになるが、両者を再び分ける
+    チューニングに備えて関数は残す。"""
     out = []
     for pair in conflicts:
         a, b = list(pair)
@@ -669,12 +675,12 @@ def build_remarks(ordered, prefs, violations, shared_notes, song_violations, art
 
     for v in violations:
         a, b, gap_str = v["team_a"], v["team_b"], v["gap_str"]
-        add(a, "掛け持ち間隔不足: {}との間隔が{}（目安:1時間、最低:40分）".format(b, gap_str), "warn")
-        add(b, "掛け持ち間隔不足: {}との間隔が{}（目安:1時間、最低:40分）".format(a, gap_str), "warn")
+        add(a, "掛け持ち間隔不足: {}との間隔が{}（基本・最低:40分）".format(b, gap_str), "warn")
+        add(b, "掛け持ち間隔不足: {}との間隔が{}（基本・最低:40分）".format(a, gap_str), "warn")
     for v in shared_notes:
         a, b, gap_str = v["team_a"], v["team_b"], v["gap_str"]
-        add(a, "掛け持ち間隔が目安未達: {}との間隔が{}（最低40分は確保、目安1時間には未達）".format(b, gap_str), "note")
-        add(b, "掛け持ち間隔が目安未達: {}との間隔が{}（最低40分は確保、目安1時間には未達）".format(a, gap_str), "note")
+        add(a, "掛け持ち間隔が基本目標未達: {}との間隔が{}".format(b, gap_str), "note")
+        add(b, "掛け持ち間隔が基本目標未達: {}との間隔が{}".format(a, gap_str), "note")
     for v in song_violations:
         a, b, gap = v["team_a"], v["team_b"], v["gap"]
         add(a, "曲の連続: {}との間が{}組（最低2組空け）".format(b, gap), "warn")
@@ -895,7 +901,7 @@ def write_check(ws, ordered, durations, conflicts, schedule):
                 judge = "許容(40分以上)"
             else:
                 judge = "要確認"
-            row = [a, b, str(timedelta(seconds=g)), "1時間 / 40分", judge]
+            row = [a, b, str(timedelta(seconds=g)), "40分", judge]
             ws.append(row)
             ri = ws.max_row
             for col in range(1, len(hdrs)+1):
@@ -989,8 +995,8 @@ def main():
     p.add_argument("--hard-similarity", action="store_true",
                    help="曲・アーティストの最低間隔(2組)をハード制約にする。挙動は--hard-min-shared-gapと同様。")
     p.add_argument("--shared-ideal-off", action="store_true",
-                   help="掛け持ち間隔の「1時間が理想」という上乗せの目的関数項を無効化し、"
-                        "40分死守（--hard-min-shared-gap併用時）または40分への到達のみを目的にする。")
+                   help="掛け持ち間隔ペアごとに付く40分到達の上乗せ目的関数項を無効化し、"
+                        "最も厳しいペアの底上げ（全体の最低ラインの引き上げ）のみを目的にする。")
     p.add_argument("--fixed-order-file", default="",
                    help="事前に決定済みの出演順(チーム名のJSON配列)を書いたファイルパス。"
                         "指定時は最適化をスキップし、そのままレポート生成のみ行う"
