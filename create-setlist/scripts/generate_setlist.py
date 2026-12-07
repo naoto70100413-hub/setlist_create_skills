@@ -163,6 +163,8 @@ def compute_block_boundaries(n, n_blocks):
         boundaries.append(idx)
     return boundaries
 
+TEAM_INTERVAL_SEC = 30   # チーム間の入りはけ時間
+
 # 優先度順: 1. 掛け持ち間隔 > 2. 曲・アーティストの連続回避 > 3. 希望時間帯
 IDEAL_SHARED_GAP_SEC = 3600   # 基本目標: 1時間
 MIN_SHARED_GAP_SEC   = 2400   # 最低ライン: 40分
@@ -175,9 +177,9 @@ PREF_DEADLINE_DECAY_SEC = 3600   # 指定時刻(before/after)を外れた場合�
 def elapsed_gap(ordered, a, b, durations, boundaries=(), break_sec=0):
     ia, ib = ordered.index(a), ordered.index(b)
     if ia > ib: ia, ib = ib, ia
-    gap = sum(durations.get(ordered[i], 0) + 30 for i in range(ia, ib))
+    gap = sum(durations.get(ordered[i], 0) + TEAM_INTERVAL_SEC for i in range(ia, ib))
     # a-b の間にブロックの休憩が挟まる場合、その分の時間も間隔に加算する
-    # （休憩は最低10分は確保される前提で見積もる）
+    # （休憩は最低13分は確保される前提で見積もる）
     crossed = sum(1 for p in boundaries if ia < p <= ib)
     return gap + crossed * break_sec
 
@@ -185,7 +187,7 @@ def estimate_start_dt(order, i, durations, boundaries, break_sec, start_dt):
     """出演順 order の position i にいるチームの、開始時刻の見積もりを返す。"""
     if start_dt is None:
         return None
-    cum = sum(durations.get(order[j], 0) + 30 for j in range(i))
+    cum = sum(durations.get(order[j], 0) + TEAM_INTERVAL_SEC for j in range(i))
     cum += break_sec * sum(1 for p in boundaries if p <= i)
     return start_dt + timedelta(seconds=cum)
 
@@ -315,11 +317,11 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
     for r in range(n):
         model.AddElement(team_at_rank[r], dur_list, dur_at_rank[r])
 
-    # 15分丸めにより休憩1回あたり最大900秒(15分)の余白が追加され得るため、
+    # 5分丸めにより休憩1回あたり最大300秒(5分)の余白が追加され得るため、
     # ブロック境界の数だけ余白を見込んでおく（過小だとINFEASIBLEになる）。
-    horizon = sum(dur_list) + 30 * n + (break_sec + 900) * len(boundaries) + 10
+    horizon = sum(dur_list) + TEAM_INTERVAL_SEC * n + (break_sec + 300) * len(boundaries) + 10
 
-    # 真夜中からの秒数（開始時刻が分かる場合のみ）。休憩終了時刻の15分丸めは
+    # 真夜中からの秒数（開始時刻が分かる場合のみ）。休憩終了時刻の5分丸めは
     # 「絶対時刻の分」に依存するため、相対秒数だけでは再現できない。
     midnight_offset = None
     if start_dt is not None:
@@ -329,29 +331,29 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
     model.Add(start_at_rank[0] == 0)
     for r in range(1, n):
         if r not in boundary_set:
-            model.Add(start_at_rank[r] == start_at_rank[r - 1] + dur_at_rank[r - 1] + 30)
+            model.Add(start_at_rank[r] == start_at_rank[r - 1] + dur_at_rank[r - 1] + TEAM_INTERVAL_SEC)
             continue
         rel_break_start = model.NewIntVar(0, horizon, "relbs_{}".format(r))
-        model.Add(rel_break_start == start_at_rank[r - 1] + dur_at_rank[r - 1] + 30)
+        model.Add(rel_break_start == start_at_rank[r - 1] + dur_at_rank[r - 1] + TEAM_INTERVAL_SEC)
         if midnight_offset is None:
             # 開始時刻が不明な場合は従来通り固定break_secで近似する。
             model.Add(start_at_rank[r] == rel_break_start + break_sec)
             continue
-        # 最終出力(round_up_15)と一致させる: 休憩開始+最低休憩時間の「絶対秒数」を
-        # 900秒(15分)単位に切り上げる。900は60の倍数のため、round_up_15が行う
-        # 「まず分単位に切り上げ→次に15分単位に切り上げ」と結果が一致する。
+        # 最終出力(round_up_5)と一致させる: 休憩開始+最低休憩時間の「絶対秒数」を
+        # 300秒(5分)単位に切り上げる。300は60の倍数のため、round_up_5が行う
+        # 「まず分単位に切り上げ→次に5分単位に切り上げ」と結果が一致する。
         abs_x = model.NewIntVar(0, horizon + midnight_offset + break_sec + 10,
                                  "absx_{}".format(r))
         model.Add(abs_x == rel_break_start + break_sec + midnight_offset)
-        rem900 = model.NewIntVar(0, 899, "rem900_{}".format(r))
-        model.AddModuloEquality(rem900, abs_x, 900)
+        rem300 = model.NewIntVar(0, 299, "rem300_{}".format(r))
+        model.AddModuloEquality(rem300, abs_x, 300)
         is_exact = model.NewBoolVar("isexact_{}".format(r))
-        model.Add(rem900 == 0).OnlyEnforceIf(is_exact)
-        model.Add(rem900 != 0).OnlyEnforceIf(is_exact.Not())
-        pad = model.NewIntVar(0, 900, "pad_{}".format(r))
+        model.Add(rem300 == 0).OnlyEnforceIf(is_exact)
+        model.Add(rem300 != 0).OnlyEnforceIf(is_exact.Not())
+        pad = model.NewIntVar(0, 300, "pad_{}".format(r))
         model.Add(pad == 0).OnlyEnforceIf(is_exact)
-        model.Add(pad == 900 - rem900).OnlyEnforceIf(is_exact.Not())
-        abs_break_end = model.NewIntVar(0, horizon + midnight_offset + 1000, "abe_{}".format(r))
+        model.Add(pad == 300 - rem300).OnlyEnforceIf(is_exact.Not())
+        abs_break_end = model.NewIntVar(0, horizon + midnight_offset + 400, "abe_{}".format(r))
         model.Add(abs_break_end == abs_x + pad)
         model.Add(start_at_rank[r] == abs_break_end - midnight_offset)
 
@@ -574,14 +576,20 @@ def assign_blocks(ordered, n_blocks):
         idx += size
     return blocks
 
-def round_up_15(dt):
-    """次の15分刻み (00/15/30/45分) に切り上げる。"""
+def round_up_5(dt):
+    """次の5分刻み (00/05/10/.../55分) に切り上げる。"""
     if dt.second > 0:
         dt = dt.replace(second=0) + timedelta(minutes=1)
-    rem = dt.minute % 15
-    return dt if rem == 0 else dt + timedelta(minutes=(15 - rem))
+    rem = dt.minute % 5
+    return dt if rem == 0 else dt + timedelta(minutes=(5 - rem))
 
-MIN_BREAK_MINUTES = 10
+MIN_BREAK_MINUTES = 13
+
+def next_team_start(prev_start, prev_duration_sec, interval_sec=TEAM_INTERVAL_SEC):
+    """次チームの出演開始時刻 = 前チームの開始時刻 + 出演時間 + 入りはけ時間。
+    各ブロックの先頭チームの開始時刻はブロック休憩側（round_up_5）で決まるため、
+    この関数はブロック内の2番目以降のチームにのみ使う。"""
+    return prev_start + timedelta(seconds=prev_duration_sec + interval_sec)
 
 def calc_schedule(blocks, durations, start_time_str):
     current = datetime.strptime(start_time_str, "%H:%M")
@@ -589,8 +597,9 @@ def calc_schedule(blocks, durations, start_time_str):
     for block_idx, block in enumerate(blocks):
         if block_idx > 0:
             break_start = current
-            # 休憩は最低10分確保しつつ、次ブロックの開始は00/15/30/45分に切り上げる
-            break_end = round_up_15(break_start + timedelta(minutes=MIN_BREAK_MINUTES))
+            # 休憩は最低13分確保しつつ、次ブロックの開始は5分刻みに切り上げる
+            # （切り上げ幅は最大4分のため、実際の休憩時間は13〜17分に収まる）
+            break_end = round_up_5(break_start + timedelta(minutes=MIN_BREAK_MINUTES))
             schedule.append({"type":"break","block":block_idx+1,
                 "start":break_start,"end":break_end,
                 "duration_sec":int((break_end-break_start).total_seconds())})
@@ -600,7 +609,7 @@ def calc_schedule(blocks, durations, start_time_str):
             end = current + timedelta(seconds=dur)
             schedule.append({"type":"team","block":block_idx+1,"name":name,
                 "start":current,"end":end,"duration_sec":dur})
-            current = end + timedelta(seconds=30)
+            current = next_team_start(current, dur)
     return schedule
 
 def real_gap(schedule, a, b):
@@ -851,7 +860,7 @@ def write_setlist(ws, schedule, df, durations, remarks):
         remark_text = "; ".join(text for text, _ in remarks.get(name, []))
         row = [team_num, block_label, fmt_time(entry["start"]),
                name, info.get("entry_id",""), info.get("song",""), info.get("artist",""),
-               fmt_dur(entry["duration_sec"]), "0:30"] + shared_cells + [remark_text]
+               fmt_dur(entry["duration_sec"]), fmt_dur(TEAM_INTERVAL_SEC)] + shared_cells + [remark_text]
         ws.append(row)
         ri = ws.max_row
         neutralize_formula_cells(ws, ri, len(headers))
