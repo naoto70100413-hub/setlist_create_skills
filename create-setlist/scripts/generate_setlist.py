@@ -3,7 +3,7 @@
 """dance-setlist: ダンスイベントセットリスト生成スクリプト"""
 import os, sys
 os.environ.setdefault('PYTHONIOENCODING', 'utf-8')
-import argparse, json, math, random, time
+import argparse, difflib, json, math, random, time, unicodedata
 try:
     from ortools.sat.python import cp_model
     HAS_ORTOOLS = True
@@ -44,6 +44,68 @@ def search_track_duration(token, track_name, artist_name, retries=3):
             return items[0]["duration_ms"] // 1000 if items else None
         except Exception: time.sleep(1)
     return None
+
+# ── 入力検証 ──────────────────────────────────────────────────────────────────
+#
+# スケジューリングは全チームの名前を文字列キーとして扱うため、列の欠落・
+# 重複チーム名・表記揺れ・掛け持ちチーム欄の誤記は、警告なく結果が壊れる
+# （制約が静かに無視される、他チームのデータで上書きされる等）。
+# 最適化を始める前に必ず検証し、致命的な問題は実行を止めて知らせる。
+
+REQUIRED_COLUMNS = {"name": "チーム名", "song": "曲名", "artist": "アーティスト名"}
+NAME_SIMILARITY_THRESHOLD = 0.85   # これ以上似ていれば表記揺れの可能性として警告
+
+def validate_required_columns(df, col_args):
+    """リネーム後のDataFrameに必須列(name/song/artist)が揃っているか確認する。
+    不足している場合は (内部キー, 元の列名指定) のタプルのリストを返す（空なら問題なし）。"""
+    missing = []
+    for key, default_label in REQUIRED_COLUMNS.items():
+        if key not in df.columns:
+            missing.append((key, col_args.get(key, default_label)))
+    return missing
+
+def normalize_name_for_compare(s):
+    """全角/半角・大文字小文字・前後空白の違いを吸収した比較用文字列を返す。"""
+    return unicodedata.normalize("NFKC", str(s)).strip().lower()
+
+def find_duplicate_team_names(names):
+    """正規化後に一致するチーム名（完全一致または表記違いの同一チーム）をグループ化して返す。
+    1件も重複が無ければ空リスト。"""
+    groups = {}
+    for n in names:
+        groups.setdefault(normalize_name_for_compare(n), []).append(n)
+    return [g for g in groups.values() if len(g) > 1]
+
+def find_similar_team_name_pairs(names, threshold=NAME_SIMILARITY_THRESHOLD):
+    """正規化しても完全一致はしないが、表記揺れの可能性がある程度似ているチーム名の
+    ペアを (チームA, チームB, 類似度) のリストで返す。"""
+    norm = {n: normalize_name_for_compare(n) for n in names}
+    uniq = list(dict.fromkeys(names))  # 出現順を保った重複なしリスト
+    pairs = []
+    for i in range(len(uniq)):
+        for j in range(i + 1, len(uniq)):
+            a, b = uniq[i], uniq[j]
+            na, nb = norm[a], norm[b]
+            if na == nb:
+                continue  # 完全一致(表記違いの重複)は find_duplicate_team_names 側で扱う
+            ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+            if ratio >= threshold:
+                pairs.append((a, b, ratio))
+    return pairs
+
+def validate_shared_team_refs(teams):
+    """掛け持ちチーム欄が実在するチーム名を指しているか確認する。
+    一致しない参照を (チーム名, 入力された参照, 近い候補またはNone) のリストで返す。"""
+    names = [t["name"] for t in teams]
+    name_set = set(names)
+    out = []
+    for t in teams:
+        for ref in t.get("shared_teams", []):
+            if ref in name_set:
+                continue
+            close = difflib.get_close_matches(ref, names, n=1, cutoff=0.6)
+            out.append((t["name"], ref, close[0] if close else None))
+    return out
 
 # ── Scheduling ───────────────────────────────────────────────────────────────
 
@@ -1030,6 +1092,9 @@ def main():
     p.add_argument("--col-shared", default="掛け持ちチーム")
     p.add_argument("--col-pref",   default="希望時間帯")
     p.add_argument("--duration-overrides", default="")
+    p.add_argument("--allow-missing-durations", action="store_true",
+                   help="Spotifyで見つからず再生時間が不明なチームがいても0秒のまま続行する。"
+                        "通常は使わず、--duration-overridesでユーザーに確認した秒数を指定すること。")
     p.add_argument("--pref-overrides", default="",
                    help='希望時間帯の構造化上書き。例: \'{"TEAM_A":{"type":"early"},"TEAM_B":{"type":"before","time":"15:00"}}\'')
     p.add_argument("--seed", type=int, default=None,
@@ -1066,6 +1131,14 @@ def main():
     col_map = {args.col_id:"entry_id", args.col_team:"name", args.col_song:"song", args.col_artist:"artist",
                args.col_shared:"shared_teams_raw", args.col_pref:"preferred_time"}
     df = df.rename(columns={k:v for k,v in col_map.items() if k in df.columns})
+
+    missing_cols = validate_required_columns(df, {
+        "name": args.col_team, "song": args.col_song, "artist": args.col_artist})
+    if missing_cols:
+        sys.exit("[ERROR] 入力ファイルに必須列が見つかりません: {}。"
+                  "実際の列名を確認し、違う場合は --col-team/--col-song/--col-artist で指定してください。"
+                  .format(", ".join("{}(--col-*)".format(label) for _, label in missing_cols)))
+
     if "shared_teams_raw" in df.columns:
         df["shared_teams"] = df["shared_teams_raw"].apply(parse_shared)
     else:
@@ -1073,6 +1146,33 @@ def main():
     if "entry_id" not in df.columns:
         df["entry_id"] = ""
     teams = df.to_dict("records")
+
+    names = [t["name"] for t in teams]
+    dup_groups = find_duplicate_team_names(names)
+    if dup_groups:
+        sys.exit("[ERROR] チーム名が重複（表記違いの同一名含む）しています: {}。"
+                  "出演順・時刻・希望時間帯などが正しく区別できなくなるため、"
+                  "入力ファイル側でチーム名を一意にしてから再実行してください。"
+                  .format(" / ".join("{{{}}}".format(", ".join(g)) for g in dup_groups)))
+
+    similar_pairs = find_similar_team_name_pairs(names)
+    if similar_pairs:
+        sys.stderr.write("WARNING: 表記揺れの可能性があるチーム名のペアがあります（別チームなら無視して構いません）:\n")
+        for a, b, ratio in similar_pairs:
+            sys.stderr.write("  「{}」 と 「{}」（類似度 {:.0%}）\n".format(a, b, ratio))
+
+    bad_shared_refs = validate_shared_team_refs(teams)
+    if bad_shared_refs:
+        lines = []
+        for name, ref, suggestion in bad_shared_refs:
+            if suggestion:
+                lines.append("  チーム「{}」の掛け持ちチーム欄「{}」→ 該当するチームが見つかりません（もしかして「{}」？）".format(name, ref, suggestion))
+            else:
+                lines.append("  チーム「{}」の掛け持ちチーム欄「{}」→ 該当するチームが見つかりません".format(name, ref))
+        sys.exit("[ERROR] 掛け持ちチーム欄に、実在するチーム名と一致しない記述があります。"
+                  "このまま進めると掛け持ち間隔の制約が静かに無視され、出演時間の重複事故に"
+                  "つながる恐れがあるため停止します。入力ファイルの表記を修正してください:\n"
+                  + "\n".join(lines))
 
     overrides = json.loads(args.duration_overrides) if args.duration_overrides else {}
     for name, val in overrides.items():
@@ -1108,8 +1208,16 @@ def main():
         missing = [t for t in teams if t["name"] not in overrides]
         for t in teams: durations[t["name"]] = overrides.get(t["name"],0)
 
+    if missing and not args.allow_missing_durations:
+        lines = ["  {}: {} / {}".format(t["name"], t["song"], t["artist"]) for t in missing]
+        sys.exit("[ERROR] 以下のチームはSpotifyで曲が見つからず、再生時間が不明です。"
+                  "このまま進めると出演時間が0秒扱いになり、スケジュール全体の時刻がずれます。"
+                  "ユーザーに再生時間（分:秒）を確認し、--duration-overrides "
+                  "'{{\"チーム名\": 秒数, ...}}' で指定して再実行してください"
+                  "（やむを得ず0秒のまま進める場合のみ --allow-missing-durations を付ける）:\n"
+                  + "\n".join(lines))
     if missing:
-        print("[手動入力が必要な曲]")
+        print("[手動入力が必要な曲（--allow-missing-durationsにより0秒として続行）]")
         for t in missing:
             print("  {}: {} / {}".format(t["name"], t["song"], t["artist"]))
 
