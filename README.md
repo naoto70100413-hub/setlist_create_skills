@@ -25,3 +25,12 @@ Claude Code 用の自作スキル集。
 cp -r dance-setlist ~/.claude/skills/
 cp -r dance-setlist-formatter ~/.claude/skills/
 ```
+
+## テスト
+
+```bash
+pip install pandas openpyxl requests ortools
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+`main` へのプッシュ・PR時に GitHub Actions (`.github/workflows/tests.yml`) で自動実行される。

@@ -7,7 +7,9 @@ import os, sys
 os.environ.setdefault('PYTHONIOENCODING', 'utf-8')
 
 import argparse
+import difflib
 import re
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -139,6 +141,36 @@ def merge_shared_teams(row, shared_cols, known_teams=None):
     return ", ".join(unique)
 
 
+NAME_SIMILARITY_THRESHOLD = 0.85   # これ以上似ていれば表記揺れの可能性として警告
+
+
+def _normalize_name_for_compare(s):
+    """全角/半角・大文字小文字・前後空白の違いを吸収した比較用文字列を返す。"""
+    return unicodedata.normalize("NFKC", str(s)).strip().lower()
+
+
+def find_similar_team_names(result_df, threshold=NAME_SIMILARITY_THRESHOLD):
+    """チーム名欄の表記揺れ（別表記の同一チーム、または似すぎて紛らわしい別チーム）の
+    可能性があるペアを (チームA, 受付番号A, チームB, 受付番号B, 類似度) のリストで返す。
+    dance-setlistスキル側はチーム名を一意のキーとして扱うため、ここで検出しておかないと
+    掛け持ち制約が静かに効かなくなる等の事故につながる。"""
+    rows = [(str(r["チーム名"]).strip(), r["受付番号"]) for _, r in result_df.iterrows()
+            if str(r["チーム名"]).strip()]
+    norm = {name: _normalize_name_for_compare(name) for name, _ in rows}
+    pairs = []
+    for i in range(len(rows)):
+        for j in range(i + 1, len(rows)):
+            name_a, id_a = rows[i]
+            name_b, id_b = rows[j]
+            if name_a == name_b:
+                continue
+            na, nb = norm[name_a], norm[name_b]
+            ratio = 1.0 if na == nb else difflib.SequenceMatcher(None, na, nb).ratio()
+            if ratio >= threshold:
+                pairs.append((name_a, id_a, name_b, id_b, ratio))
+    return pairs
+
+
 def find_duplicate_suspects(result_df):
     """曲名・アーティスト名が完全一致する行が複数の受付番号にまたがっている場合、
     重複申込の疑いとして検出する（氏名・メールは本スクリプトの入力に含まれないため、
@@ -185,7 +217,7 @@ def neutralize_formula_cell(cell):
         cell.data_type = "s"
 
 
-def write_excel(output_path, result_df, missing_ids, duplicate_suspects=None):
+def write_excel(output_path, result_df, missing_ids, duplicate_suspects=None, similar_team_names=None):
     wb = Workbook()
     ws = wb.active
     ws.title = "出演チームリスト"
@@ -258,6 +290,31 @@ def write_excel(output_path, result_df, missing_ids, duplicate_suspects=None):
         widths = [24, 20, 24, 40]
         for i, w in enumerate(widths, 1):
             ws3.column_dimensions[get_column_letter(i)].width = w
+
+    # Warning sheet for near-duplicate team names (表記揺れ)
+    if similar_team_names:
+        ws4 = wb.create_sheet("チーム名表記揺れチェック")
+        hdrs = ["チーム名A", "受付番号A", "チーム名B", "受付番号B", "類似度", "備考"]
+        ws4.append(hdrs)
+        for col in range(1, len(hdrs) + 1):
+            c = ws4.cell(1, col)
+            c.fill = HDR_FILL; c.font = HDR_FONT
+            c.alignment = Alignment(horizontal="center"); c.border = bdr()
+        for name_a, id_a, name_b, id_b, ratio in similar_team_names:
+            row = [name_a, id_a, name_b, id_b, "{:.0%}".format(ratio),
+                   "同一チームの表記ゆれ、または紛らわしい別チームの可能性。要確認"]
+            ws4.append(row)
+            ri = ws4.max_row
+            for col in range(1, len(hdrs) + 1):
+                c = ws4.cell(ri, col)
+                c.fill = NOTE_FILL
+                c.font = Font(name="Arial", size=10)
+                c.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                c.border = bdr()
+                neutralize_formula_cell(c)
+        widths4 = [22, 12, 22, 12, 10, 40]
+        for i, w in enumerate(widths4, 1):
+            ws4.column_dimensions[get_column_letter(i)].width = w
 
     # Column widths (main sheet)
     for i, w in enumerate(COL_WIDTHS, 1):
@@ -362,7 +419,8 @@ def main():
         out_path = "setlist_input_{}.xlsx".format(datetime.now().strftime("%Y%m%d"))
 
     duplicate_suspects = find_duplicate_suspects(result)
-    write_excel(out_path, result, missing_ids, duplicate_suspects)
+    similar_team_names = find_similar_team_names(result)
+    write_excel(out_path, result, missing_ids, duplicate_suspects, similar_team_names)
 
     print("FORMATTER COMPLETE: {}".format(out_path))
     print("  {} チームを出力しました".format(len(result)))
@@ -375,6 +433,10 @@ def main():
     if duplicate_suspects:
         print("WARNING: 重複申込の疑いが {} 組 → 「重複疑いチェック」シートを確認してください".format(
             len(duplicate_suspects)))
+    if similar_team_names:
+        print("WARNING: 表記揺れの可能性があるチーム名が {} 組 → 「チーム名表記揺れチェック」シートを確認してください。"
+              "掛け持ちチーム欄に影響する場合、dance-setlistスキル実行時に制約が静かに無視される恐れがあります".format(
+            len(similar_team_names)))
     print("次のステップ: このファイルを dance-setlist スキルの入力として使用できます")
 
 
