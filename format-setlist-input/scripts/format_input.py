@@ -45,23 +45,84 @@ def find_col(df, candidates):
     return None
 
 
+def find_id_col(df, override=""):
+    """受付番号列を選ぶ。--col-id の明示指定 > 「受付番号(数値)」 > 「受付番号」等の順。
+    「受付番号」と「受付番号(数値)」が併存する場合に前者を拾わないようにする
+    （カッコの全角半角・空白の違いは無視する）。"""
+    if override and override in df.columns:
+        return override
+    for col in df.columns:
+        if re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(col))) == "受付番号(数値)":
+            return col
+    return find_col(df, ["受付番号", "受付No", "No", "番号", "ID"])
+
+
+_TIMESTAMP_RE = re.compile(
+    r"(\d{4})\s*[/\-.年]\s*(\d{1,2})\s*[/\-.月]\s*(\d{1,2})\s*日?"
+    r"(?:[T\s]*(?:午前|午後|AM|PM)?\s*(\d{1,2}):(\d{1,2})(?::(\d{1,2})(\.\d+)?)?)?",
+    re.IGNORECASE)
+
+
+def parse_timestamp(val):
+    """回答日時を1件ずつ解析する（列内の書式混在・午前/午後表記に対応）。
+    同じフォーム内の比較に使うため、GMT+9等のタイムゾーン表記は無視する。
+    解析できなければ NaT を返す。"""
+    v = unicodedata.normalize("NFKC", str(val)).strip()
+    m = _TIMESTAMP_RE.match(v)
+    try:
+        if m:
+            year, month, day, hour, minute, sec, frac = m.groups()
+            hour = int(hour or 0)
+            if re.search(r"午後|PM", v, re.IGNORECASE) and hour < 12:
+                hour += 12
+            elif re.search(r"午前|AM", v, re.IGNORECASE) and hour == 12:
+                hour = 0
+            return pd.Timestamp(year=int(year), month=int(month), day=int(day), hour=hour,
+                                minute=int(minute or 0), second=int(sec or 0),
+                                microsecond=int(float(frac or 0) * 1000000))
+        ts = pd.to_datetime(v, errors="coerce")
+        return ts if pd.isna(ts) else ts.tz_localize(None)
+    except (ValueError, OverflowError):
+        return pd.NaT
+
+
+def drop_blank_ids(df, id_col, label):
+    """受付番号が空欄の行は同じチームかどうか判定できないため、警告して除外する。"""
+    blank = df[id_col].astype(str).str.strip() == ""
+    if blank.any():
+        print("WARNING: [{}] 受付番号が空欄の行を {} 件除外しました（データ{}行目）".format(
+            label, int(blank.sum()), "・".join(str(i + 1) for i in df.index[blank])))
+    return df[~blank]
+
+
 def dedup_by_latest_timestamp(df, id_col, ts_col, label):
-    """受付番号が重複する行がある場合、タイムスタンプが最新の行を残す。
-    タイムスタンプが無い/解析できない行は最も古いものとして扱う
-    （同一受付番号内で全て解析不能な場合は、元のファイル内で最後に登場した行を残す）。
-    """
-    if ts_col is None or ts_col not in df.columns:
-        return df
-    dup_ids = df.loc[df.duplicated(subset=id_col, keep=False), id_col].unique()
-    if len(dup_ids) > 0:
-        print("[{}] 受付番号の重複を検出: {} 件 → タイムスタンプが新しい行を採用".format(label, len(dup_ids)))
-    df = df.copy()
-    df["_ts_parsed"] = pd.to_datetime(df[ts_col], errors="coerce")
-    # タイムスタンプ未解析(NaT)の行は最も古い扱いとし、先頭に寄せる。
-    # 全て未解析の同一受付番号内では、安定ソートにより元ファイルで最後に登場した行が残る。
-    df = df.sort_values("_ts_parsed", kind="stable", na_position="first")
-    df = df.drop_duplicates(subset=id_col, keep="last")
-    return df.drop(columns=["_ts_parsed"]).sort_index()
+    """同じ受付番号の行が複数ある場合、最後に提出された1行だけを残す。
+    タイムスタンプが最新の行を採用し、同時刻なら下にある行を採用する。
+    タイムスタンプ列が無い、または解析できない日時を含む受付番号では、
+    新旧を比較できないため最も下にある行を採用する。"""
+    has_ts = ts_col is not None and ts_col in df.columns
+    drop_idx, dup_ids, unreadable_ids = [], [], []
+    for _, group in df.groupby(df[id_col].map(entry_id_key), sort=False):
+        if len(group) == 1:
+            continue
+        keep = group.index[-1]
+        if has_ts:
+            parsed = [parse_timestamp(v) for v in group[ts_col]]
+            if any(pd.isna(t) for t in parsed):
+                unreadable_ids.append(group.at[keep, id_col])
+            else:
+                keep = max(zip(parsed, group.index))[1]
+        dup_ids.append(group.at[keep, id_col])
+        drop_idx.extend(i for i in group.index if i != keep)
+    if dup_ids:
+        print("[{}] 受付番号の重複を検出: {} 件（{}）→ 最後に提出された回答を採用し、{} 行を不採用".format(
+            label, len(dup_ids), ", ".join(dup_ids), len(drop_idx)))
+        if not has_ts:
+            print("WARNING: [{}] タイムスタンプ列がないため、最も下の行を最後の回答とみなしました".format(label))
+    if unreadable_ids:
+        print("WARNING: [{}] 日時を読み取れない回答があるため、最も下の行を最後の回答とみなしました: {}".format(
+            label, ", ".join(unreadable_ids)))
+    return df.drop(index=drop_idx)
 
 
 def normalize_entry_id(val):
@@ -70,6 +131,12 @@ def normalize_entry_id(val):
     v = str(val).strip()
     m = re.match(r"\s*(\d+)", v)
     return m.group(1) if m else v
+
+
+def entry_id_key(val):
+    """受付番号の照合用キー。「01」「1」「１」を同じ番号とみなす。"""
+    v = unicodedata.normalize("NFKC", normalize_entry_id(val))
+    return str(int(v)) if re.fullmatch(r"\d+", v) else v
 
 
 PLACEHOLDER_TEAM_NAMES = {"", "未定", "tbd", "未確定", "調整中", "なし"}
@@ -331,7 +398,8 @@ def main():
     p.add_argument("--teams",  required=True,  help="チーム情報CSVのパス（受付番号・チーム名・掛け持ち列・希望時間帯）")
     p.add_argument("--output", default="",     help="出力Excelのパス（省略時は自動命名）")
     # Column name overrides
-    p.add_argument("--col-id",            default="受付番号")
+    p.add_argument("--col-id",            default="",
+                   help="受付番号列の名前（省略時: 受付番号(数値) → 受付番号 の順に自動検出）")
     p.add_argument("--col-song",          default="曲名")
     p.add_argument("--col-artist",        default="アーティスト名")
     p.add_argument("--col-team",          default="チーム名")
@@ -347,8 +415,8 @@ def main():
     df_teams = read_csv_auto(args.teams)
 
     # --- Detect key columns ---
-    id_col_s = find_col(df_songs, [args.col_id, "受付番号", "受付No", "No", "番号", "ID"])
-    id_col_t = find_col(df_teams, [args.col_id, "受付番号", "受付No", "No", "番号", "ID"])
+    id_col_s = find_id_col(df_songs, args.col_id)
+    id_col_t = find_id_col(df_teams, args.col_id)
     song_col   = find_col(df_songs, [args.col_song,   "曲名", "楽曲名", "曲"])
     artist_col = find_col(df_songs, [args.col_artist, "アーティスト名", "アーティスト", "歌手"])
     team_col   = find_col(df_teams, [args.col_team,   "チーム名", "チーム", "団体名"])
@@ -365,7 +433,11 @@ def main():
     df_songs[id_col_s] = df_songs[id_col_s].apply(normalize_entry_id)
     df_teams[id_col_t] = df_teams[id_col_t].apply(normalize_entry_id)
 
-    # --- 受付番号の重複行はタイムスタンプが新しい方を採用 ---
+    print("受付番号の列: 曲情報「{}」 / チーム情報「{}」".format(id_col_s, id_col_t))
+    df_songs = drop_blank_ids(df_songs, id_col_s, "曲情報")
+    df_teams = drop_blank_ids(df_teams, id_col_t, "チーム情報")
+
+    # --- 同じ受付番号の回答は最後に提出されたものだけを採用 ---
     df_songs = dedup_by_latest_timestamp(df_songs, id_col_s, ts_col_s, "曲情報")
     df_teams = dedup_by_latest_timestamp(df_teams, id_col_t, ts_col_t, "チーム情報")
 
@@ -396,16 +468,18 @@ def main():
         lambda row: merge_shared_teams(row, shared_cols, known_teams), axis=1
     )
 
-    # --- Join on __id__ ---
-    songs_slim = df_songs[["__id__", "曲名", "アーティスト名"]]
-    teams_slim = df_teams[["__id__", "チーム名", "掛け持ちチーム", "希望時間帯"]]
+    # --- Join（「01」と「1」等の表記差は照合キーで吸収し、出力は曲情報側の表記を使う） ---
+    df_songs["__key__"] = df_songs["__id__"].map(entry_id_key)
+    df_teams["__key__"] = df_teams["__id__"].map(entry_id_key)
+    songs_slim = df_songs[["__key__", "__id__", "曲名", "アーティスト名"]]
+    teams_slim = df_teams[["__key__", "チーム名", "掛け持ちチーム", "希望時間帯"]]
 
-    merged = pd.merge(songs_slim, teams_slim, on="__id__", how="inner")
+    merged = pd.merge(songs_slim, teams_slim, on="__key__", how="inner")
 
     # Detect unmatched
-    all_ids = set(df_songs["__id__"]) | set(df_teams["__id__"])
-    matched_ids = set(merged["__id__"])
-    missing_ids = sorted(all_ids - matched_ids)
+    matched_keys = set(merged["__key__"])
+    missing_ids = sorted(i for d in (df_songs, df_teams)
+                         for i, k in zip(d["__id__"], d["__key__"]) if k not in matched_keys)
 
     # Final column order
     result = merged.rename(columns={"__id__": "受付番号"})
