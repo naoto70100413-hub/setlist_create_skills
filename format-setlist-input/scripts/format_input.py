@@ -170,6 +170,11 @@ NO_SHARED_WORDS = {"なし", "無し", "無", "ナシ", "特になし", "特に�
                    "掛け持ちなし", "掛け持ち無し", "なしです", "いません", "none", "n/a",
                    "-", "ー", "―", "—", "–", "×"}
 
+NO_TEAM = "該当するチームがない"
+_SEPARATOR = r"[,，、､;；・･\r\n]"
+REVIEW_MARK = "【要確認】"
+_MAX_READINGS = 16   # 読み方の組み合わせ爆発を防ぐ上限（2通り以上あれば要確認になる）
+
 # 括弧内（備考）の区切り文字では分割しない
 _SPLIT_RE = re.compile(r"((?:[（(][^（）()]*[）)]|[^,，、､;；・･\r\n])+)|([,，、､;；・･\r\n])")
 _NUMBERED_RE = re.compile(
@@ -178,8 +183,8 @@ _NUMBERED_RE = re.compile(
 
 
 def _match_key(s):
-    """全角/半角・大文字小文字・空白の違いを無視した照合用キー。"""
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(s))).lower()
+    """全角/半角・大文字小文字・空白・「、」と「,」の違いを無視した照合用キー。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(s))).lower().replace("、", ",")
 
 
 _NONE_KEYS = {_match_key(w) for w in NO_SHARED_WORDS}
@@ -226,7 +231,7 @@ class SharedTeamResolver:
             return ST_EXACT, [text], ""
         group = self.by_key.get(_match_key(text), [])
         if len(group) == 1:
-            return ST_FIXED, list(group), "全角半角・大文字小文字・空白の違い"
+            return ST_FIXED, list(group), "全角半角・大文字小文字・空白・「、」と「,」の違い"
         if group:
             return ST_REVIEW, [], "表記違いの同名チームが複数ある"
         return None
@@ -259,7 +264,7 @@ class SharedTeamResolver:
                 return ST_REVIEW, [], "曲情報がなく出力対象外のチームを指している"
         if _match_key(text) in self.excluded_keys:
             return ST_REVIEW, [], "曲情報がなく出力対象外のチームを指している"
-        return ST_REVIEW, [], "該当するチームがない"
+        return ST_REVIEW, [], NO_TEAM
 
     def _match_spaced(self, text):
         """「TEAM_A TEAM_B」のような空白区切り。全体が余りなくチーム名に分かれる場合だけ採用する。"""
@@ -297,7 +302,8 @@ class SharedTeamResolver:
             if status in (ST_EXACT, ST_FIXED):
                 rest = text[text.index(head) + len(head):]
                 mentioned = set()
-                for piece in re.split(r"[／/（）(),，、､;；・･\r\n]", rest):
+                pieces = re.split(r"[／/（）(),，、､;；・･\r\n]", rest)
+                for piece in pieces + re.split(r"[／/（）()]", rest):
                     if piece.strip():
                         s, found, _ = self._match(piece.strip())
                         if s in (ST_EXACT, ST_FIXED):
@@ -307,7 +313,7 @@ class SharedTeamResolver:
                 if reason == "受付番号のみの記載" and not mentioned:
                     return ST_REVIEW, [], "受付番号は実在するが、チーム名が一致しない"
                 return ST_FIXED, names, "曲名・備考つきの記載" + ("／" + reason if reason else "")
-            if reason != "該当するチームがない":
+            if reason != NO_TEAM:
                 return ST_REVIEW, [], reason
             return first
         names = self._match_spaced(text)
@@ -342,28 +348,130 @@ class SharedTeamResolver:
         self.used_overrides.add(key)
         return ST_CONFIRMED, list(self.overrides[key][0]), "ユーザー確認済みの指定"
 
+    def _match_span(self, parts, start, end):
+        """parts[start:end]（区切り文字を挟む場合もある）を1つの記載として照合する。"""
+        text = "".join(parts[start:end]).strip()
+        # 「花、鳥、風（曲名）」の備考は末尾にある場合だけ外す。途中にあるなら複数の記載が並んでいる
+        if re.search(r"[／/（(]", "".join(parts[start:end - 1])):
+            hit = self._match(text)
+        else:
+            hit = self._match_segment(text)
+        if hit[0] == ST_REVIEW:
+            # チーム名自体の先頭・末尾が区切り文字の場合（例:「Wow、」）
+            for a, b in ((start, end + 1), (start - 1, end), (start - 1, end + 1)):
+                if a >= 0 and b <= len(parts):
+                    named = self._match_name("".join(parts[a:b]).strip())
+                    if named and named[0] != ST_REVIEW:
+                        return named
+        return hit
+
     def _resolve_cell(self, entry_id, cell):
-        """1セルを [(元の記載, 状態, チーム名リスト, 理由), ...] に分解する。"""
+        """1セルを [(元の記載, 状態, チーム名リスト, 理由, 候補), ...] に分解する。"""
         parts = [m.group(0) for m in _SPLIT_RE.finditer(cell)]
         # 括弧が閉じていない等で拾えない文字があっても、内容を落とさない
         if "".join(parts) != cell:
             parts = [cell]
-        out, i = [], 0
-        while i < len(parts):
-            if not parts[i].strip() or re.fullmatch(r"[,，、､;；・･\r\n]", parts[i]):
-                i += 1
-                continue
-            # チーム名自体が「、」等を含む場合があるため、長くつないだ形から順に試す
-            for j in range(len(parts), i, -1):
-                text = "".join(parts[i:j]).strip()
+        tokens = [i for i, p in enumerate(parts) if p.strip() and not re.fullmatch(_SEPARATOR, p)]
+
+        # ユーザー確認済みの指定を最優先で当て、残った区間だけを照合する
+        out, i, begin = [], 0, 0
+        while i < len(tokens):
+            for j in range(len(tokens), i, -1):
+                text = "".join(parts[tokens[i]:tokens[j - 1] + 1]).strip()
                 hit = self._override(entry_id, text)
-                if not hit:
-                    hit = self._match_segment(text) if j == i + 1 else self._match(text)
-                if hit[0] != ST_REVIEW or j == i + 1:
-                    out.append((text,) + tuple(hit))
-                    i = j
+                if hit:
+                    out.extend(self._resolve_tokens(parts, tokens[begin:i]))
+                    out.append((text,) + hit + ([],))
+                    i = begin = j
                     break
+            else:
+                i += 1
+        out.extend(self._resolve_tokens(parts, tokens[begin:]))
         return out
+
+    def _resolve_tokens(self, parts, tokens):
+        """区切り文字で分けた断片の並びを、チーム名の一覧と照合しながらまとめ直す。
+
+        チーム名自体が「、」「,」等を含む場合があるため、断片のあらゆるつなぎ方を照合する。
+        余りなく読める方法が1通りなら採用し、2通り以上あれば要確認にする。"""
+        n = len(tokens)
+
+        def text_of(a, b):
+            return "".join(parts[tokens[a]:tokens[b - 1] + 1]).strip()
+
+        hits = {(a, b): self._match_span(parts, tokens[a], tokens[b - 1] + 1)
+                for a in range(n) for b in range(a + 1, n + 1)}
+        valid = {span: hit for span, hit in hits.items() if hit[0] != ST_REVIEW}
+
+        items, a = [], 0   # items: (開始, 終了, 状態, チーム名リスト, 理由, 候補)
+        while a < n:
+            # 重なり合う照合結果をひとまとまりの範囲 [a, end) として扱う
+            end, k = a + 1, a
+            while k < end:
+                end = max([end] + [y for x, y in valid if x == k])
+                k += 1
+            # 範囲を余りなく読む方法を、チーム名の集合ごとに集める
+            readings = {a: {frozenset(): []}}
+            for k in range(a + 1, end + 1):
+                found = {}
+                for (x, y), hit in valid.items():
+                    if y == k and x in readings:
+                        for names, spans in readings[x].items():
+                            found.setdefault(names | frozenset(hit[1]), spans + [(x, y)])
+                readings[k] = dict(list(found.items())[:_MAX_READINGS])
+            full = readings[end]
+            if len(full) > 1:
+                names = [t for spans in sorted(full.values(), key=len) for s in spans for t in valid[s][1]]
+                items.append((a, end, ST_REVIEW, [], "区切り文字を含む1つのチーム名とも、複数のチームとも読める",
+                              list(dict.fromkeys(names))))
+            elif full:
+                items.extend(s + tuple(valid[s]) + ([],) for s in next(iter(full.values())))
+            else:
+                # 余りが出る場合は、長く一致するものから採用し、残りを要確認にする
+                k = a
+                while k < end:
+                    y = max([y for x, y in valid if x == k and y <= end] or [k + 1])
+                    items.append((k, y) + tuple(hits[(k, y)]) + (None,))
+                    k = y
+            a = end
+
+        items = self._group_fragments(items, text_of, hits)
+        return [(text_of(x, y), status, names, reason,
+                 self.candidates(text_of(x, y)) if status == ST_REVIEW and not cands else cands or [])
+                for x, y, status, names, reason, cands in items]
+
+    def _name_similarity(self, text):
+        """区切り文字を含むチーム名のうち、最も近いものとの類似度を返す。"""
+        texts = [text, _cut_before_marker(text)]
+        texts += [num[1] for num in map(self._numbered, texts) if num and num[1]]
+        return max([difflib.SequenceMatcher(None, _match_key(t), key).ratio()
+                    for t in texts for key in self.by_key if re.search(_SEPARATOR, key)] or [0])
+
+    def _group_fragments(self, items, text_of, hits):
+        """「花、鳥、凧」のように、区切り文字を含むチーム名の誤記が断片に分かれたものを
+        1件の要確認にまとめる。似たチーム名がない断片は、別々の要確認のまま残す。"""
+        best = None
+        for i in range(len(items)):
+            for j in range(i + 2, len(items) + 1):
+                group = items[i:j]
+                # 確実に照合できた複数断片の名前や、候補の決まった要確認は崩さない
+                if any(g[1] - g[0] > 1 for g in group):
+                    break
+                if all(g[2] != ST_REVIEW for g in group):
+                    continue
+                ratio = self._name_similarity(text_of(group[0][0], group[-1][1]))
+                # 同点なら短いまとまりを優先し、無関係な記載を巻き込まない
+                if ratio >= 0.6 and (best is None or (ratio, i - j) > best[0]):
+                    best = ((ratio, i - j), i, j)
+        if not best:
+            return items
+        _, i, j = best
+        x, y = items[i][0], items[j - 1][1]
+        reason = hits[(x, y)][2]
+        if reason == NO_TEAM:
+            reason = "区切り文字を含むチーム名の誤記の可能性がある"
+        return (self._group_fragments(items[:i], text_of, hits) + [(x, y, ST_REVIEW, [], reason, None)]
+                + self._group_fragments(items[j:], text_of, hits))
 
     def resolve_row(self, entry_id, own_name, cells):
         """1チーム分の掛け持ち欄を照合し、(出力文字列, 記録のリスト) を返す。"""
@@ -372,21 +480,28 @@ class SharedTeamResolver:
             cell = str(cell).strip()
             if not cell:
                 continue
-            for raw, status, names, reason in self._resolve_cell(entry_id, cell):
+            for raw, status, names, reason, cands in self._resolve_cell(entry_id, cell):
                 if own_name in names and status != ST_CONFIRMED:
                     # 自分自身への参照は後工程で黙って無視されるため、ここで確認を促す
                     status, reason = ST_REVIEW, "記入元と同じチームを指している"
-                    names = []
+                    names, cands = [], self.candidates(raw)
                 if status == ST_REVIEW:
-                    values.append(raw)
+                    # 元の記載（やカンマで分かれた断片）が実在チーム名として通ると
+                    # 後工程で止まらないため、その恐れがある場合は印を付ける
+                    values.append(REVIEW_MARK + raw if raw in self.names or "," in raw else raw)
                 else:
                     values.extend(names)
                 if status != ST_EXACT:
-                    cands = [c for c in self.candidates(raw) if c != own_name] if status == ST_REVIEW else []
+                    cands = [c for c in cands if c != own_name]
                     records.append({"受付番号": entry_id, "チーム名": own_name, "セル": cell, "元の記載": raw,
                                     "状態": status, "修正後": ", ".join(names), "理由": reason,
                                     "候補": ", ".join(cands)})
-        return ", ".join(dict.fromkeys(values)), records
+        values = list(dict.fromkeys(values))
+        joined = ", ".join(values)
+        # 別々の「X」「Y」が、後工程で「X, Y」という1チームに読まれるのを防ぐ
+        if any(", " in n and n in joined and n not in values for n in self.names):
+            joined = ",".join(values)
+        return joined, records
 
     def unused_overrides(self):
         return [(v[1], v[2]) for k, v in self.overrides.items() if k not in self.used_overrides]

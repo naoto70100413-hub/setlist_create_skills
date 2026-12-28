@@ -258,6 +258,8 @@ class SharedTeamResolverTest(unittest.TestCase):
     def test_ambiguous_and_self_reference_need_review(self):
         self._assert_review("ＴＥＡＭ", "複数ある", teams=[("01", "Z"), ("02", "TEAM"), ("03", "team")])
         self._assert_review("01", "記入元と同じ")
+        # 実在チーム名のままだと後工程で止まらないため、印が付く
+        self.assertEqual(self._resolve("Z")[0], "【要確認】Z")
 
     def test_excluded_team_reason(self):
         self._assert_review("GONE", "出力対象外", excluded=[("10", "GONE")])
@@ -270,6 +272,57 @@ class SharedTeamResolverTest(unittest.TestCase):
         value, records = self._resolve("誤記、03 TEAM_A")
         self.assertEqual(value, "誤記, TEAM_A")
         self.assertEqual([r["状態"] for r in records], [fi.ST_REVIEW, fi.ST_FIXED])
+
+    SEP_TEAMS = [("01", "Z"), ("02", "TEAM_A"), ("03", "花、鳥、風"), ("04", "X,Y"), ("05", "Blue Moon")]
+
+    def test_separator_in_team_name(self):
+        for raw, expected in [
+            ("TEAM_A、花、鳥、風、X,Y,Blue Moon", "TEAM_A, 花、鳥、風, X,Y, Blue Moon"),
+            ("TEAM_A,花,鳥,風", "TEAM_A, 花、鳥、風"),
+            ("X、Y、TEAM_A", "X,Y, TEAM_A"),
+            ("03 花、鳥、風、04 X,Y", "花、鳥、風, X,Y"),
+            ("TEAM_A、花、鳥、風（曲1、曲2）、X,Y", "TEAM_A, 花、鳥、風, X,Y"),
+            ("花、鳥、風/曲名、TEAM_A", "花、鳥、風, TEAM_A"),
+            ("TEAM_A 花、鳥、風", "TEAM_A, 花、鳥、風"),
+        ]:
+            value, records = self._resolve(raw, teams=self.SEP_TEAMS)
+            self.assertEqual(value, expected, raw)
+            self.assertNotIn(fi.ST_REVIEW, [r["状態"] for r in records], raw)
+        self.assertEqual(self._resolve("Wow、TEAM_A", teams=self.TEAMS + [("20", "Wow、")])[0], "Wow、, TEAM_A")
+
+    def test_misspelled_name_with_separator_is_one_review(self):
+        for raw, group in [("花、鳥、凧、TEAM_A", "花、鳥、凧"), ("TEAM_A、花、鳥、X,Y", "花、鳥"),
+                           ("03 花、鳥、凧（曲）、TEAM_A", "03 花、鳥、凧（曲）")]:
+            _, records = self._resolve(raw, teams=self.SEP_TEAMS)
+            self.assertEqual([(r["元の記載"], r["状態"]) for r in records], [(group, fi.ST_REVIEW)], raw)
+            self.assertIn("花、鳥、風", records[0]["候補"])
+        rec = self._assert_review("02 花、鳥、風", "別のチーム", teams=self.SEP_TEAMS)
+        self.assertEqual(rec["候補"], "TEAM_A, 花、鳥、風")
+        _, records = self._resolve("TYPO1、TYPO2", teams=self.SEP_TEAMS)
+        self.assertEqual([r["元の記載"] for r in records], ["TYPO1", "TYPO2"])
+        value, _ = self._resolve("花、鳥、凧、TEAM_A", teams=self.SEP_TEAMS,
+                                 overrides={"01": {"花、鳥、凧": "花、鳥、風"}})
+        self.assertEqual(value, "花、鳥、風, TEAM_A")
+
+    def test_ambiguous_readings_need_review(self):
+        teams = [("01", "Z"), ("02", "ALPHA"), ("03", "BETA"), ("04", "ALPHA、BETA")]
+        for raw in ("ALPHA、BETA", "ALPHA,BETA"):
+            value, records = self._resolve(raw, teams=teams)
+            self.assertEqual(value, "【要確認】" + raw)
+            self.assertIn("とも読める", records[0]["理由"])
+            for target, expected in (("ALPHA、BETA", "ALPHA、BETA"), (["ALPHA", "BETA"], "ALPHA, BETA")):
+                self.assertEqual(self._resolve(raw, teams=teams, overrides={"1": {raw: target}})[0], expected)
+        # 順序が違えば読み方は1通り
+        self.assertEqual(self._resolve("BETA、ALPHA", teams=teams), ("BETA, ALPHA", []))
+        crossing = [("01", "Z"), ("02", "A、B"), ("03", "C"), ("04", "A"), ("05", "B、C")]
+        self.assertEqual(self._resolve("A、B、C", teams=crossing)[1][0]["状態"], fi.ST_REVIEW)
+        # 余りなく読める方法が1通りだけなら、それを採用する
+        self.assertEqual(self._resolve("A、B、C", teams=[crossing[0]] + crossing[3:] + [crossing[1]])[0],
+                         "A, B、C")
+
+    def test_separate_teams_not_joined_into_one_name(self):
+        teams = [("01", "Z"), ("02", "X"), ("03", "Y"), ("04", "X, Y")]
+        self.assertEqual(self._resolve("X", "Y", teams=teams)[0], "X,Y")
 
     def test_second_team_after_slash_is_not_dropped(self):
         self._assert_review("TEAM_A/TEAM_B", "複数のチーム")
