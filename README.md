@@ -4,7 +4,7 @@ Claude Code 用の自作スキル集。
 
 ## スキル一覧
 
-### dance-setlist
+### create-setlist
 
 ダンスイベントのセットリスト・スケジュール表を自動作成する。
 
@@ -12,18 +12,18 @@ Claude Code 用の自作スキル集。
 - Spotify API で再生時間を自動取得
 - 時刻入りのスケジュール表を Excel で出力
 
-### dance-setlist-formatter
+### format-setlist-input
 
-ダンスイベントの申込 CSV を dance-setlist スキル用の入力 Excel に整形する。
+ダンスイベントの申込 CSV を create-setlist スキル用の入力 Excel に整形する。
 
 - 曲情報 CSV とチーム情報 CSV の 2 ファイルを受け取り受付番号をキーに結合
-- 掛け持ち列を自動統合して所定の 5 列 Excel を出力
+- 掛け持ち列を自動統合して所定の 6 列 Excel を出力
 
 ## インストール
 
 ```bash
-cp -r dance-setlist ~/.claude/skills/
-cp -r dance-setlist-formatter ~/.claude/skills/
+mkdir -p ~/.claude/skills
+cp -r create-setlist format-setlist-input ~/.claude/skills/
 ```
 
 ## テスト
