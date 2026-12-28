@@ -169,6 +169,15 @@ class InputValidationTest(unittest.TestCase):
         result = gs.validate_shared_team_refs(teams)
         self.assertEqual(result, [("A", "ZZZZZ", None)])
 
+    def test_validate_shared_team_refs_suggestion_ignores_case_and_width(self):
+        teams = [{"name": "Z", "shared_teams": ["team_a", "ＴＥＡＭ_Ａ"]}, {"name": "TEAM_A", "shared_teams": []}]
+        self.assertEqual([r[2] for r in gs.validate_shared_team_refs(teams)], ["TEAM_A", "TEAM_A"])
+
+    def test_parse_shared_keeps_known_name_containing_comma(self):
+        self.assertEqual(gs.parse_shared("A, X,Y, B", {"A", "X,Y", "B"}), ["A", "X,Y", "B"])
+        self.assertEqual(gs.parse_shared("A, B"), ["A", "B"])
+        self.assertEqual(gs.parse_shared(float("nan")), [])
+
 
 class ScheduleCalcTest(unittest.TestCase):
     def test_next_team_start_adds_duration_and_interval(self):

@@ -8,6 +8,7 @@ os.environ.setdefault('PYTHONIOENCODING', 'utf-8')
 
 import argparse
 import difflib
+import json
 import re
 import unicodedata
 from datetime import datetime
@@ -153,59 +154,253 @@ def resolve_placeholder_name(name, entry_id):
 
 def _cut_before_marker(val):
     """「チーム名/曲名」「チーム名（備考）」のような形式から、前半のチーム名候補を取り出す。"""
-    v = val
-    for marker in ("／", "/", "（", "("):
-        if marker in v:
-            candidate = v.split(marker)[0].strip()
-            if candidate:
-                v = candidate
-            break
-    return v
+    m = re.search(r"[／/（(]", val)
+    return (val[:m.start()].strip() or val) if m else val
 
 
-def merge_shared_teams(row, shared_cols, known_teams=None):
-    """掛け持ち列群の値を収集してカンマ区切りの1文字列に統合する。
-    既知のチーム名リスト(known_teams)があれば、「チーム名/曲名」形式や
-    区切り文字で分割した際にチーム名自体が壊れないよう復元を試みる。"""
-    known_teams = known_teams or set()
-    teams = []
-    for col in shared_cols:
-        val = str(row.get(col, "")).strip()
-        if not val:
-            continue
-        if val in known_teams:
-            teams.append(val)
-            continue
-        cut_val = _cut_before_marker(val)
-        if cut_val in known_teams:
-            teams.append(cut_val)
-            continue
-        # オーバーフロー列はすでにカンマ・読点・スペース区切りの場合があるので分割。
-        # ただしチーム名自体に読点等を含むケースがあるため、分割片を既知の
-        # チーム名リストに対して前方から結合復元できないか試みる。
-        for sep in (",", "、", "・", "　", " "):
-            if sep in cut_val:
-                parts = [p.strip() for p in cut_val.split(sep) if p.strip()]
-                resolved, buf = [], ""
-                for p in parts:
-                    buf = (buf + sep + p) if buf else p
-                    if buf in known_teams:
-                        resolved.append(buf)
-                        buf = ""
-                if buf:
-                    resolved.append(buf)
-                teams.extend(resolved if resolved else parts)
+# ── 掛け持ち欄の照合 ──────────────────────────────────────────────────────────
+#
+# 掛け持ち欄は自由記述のため「03 TEAM_A」「team_a」「03」等の揺れが起きる。
+# 確実に1チームへ決まるものだけ自動修正し、推測が必要なものは元の記載を残して
+# 「要確認」にする（誤った相手に直すと、本来の相手との間隔制約が静かに消えるため）。
+
+ST_EXACT, ST_FIXED, ST_NONE, ST_CONFIRMED, ST_REVIEW = "一致", "自動修正", "空欄扱い", "確認済み", "要確認"
+
+NO_SHARED_WORDS = {"なし", "無し", "無", "ナシ", "特になし", "特に無し", "ありません", "特にありません",
+                   "掛け持ちなし", "掛け持ち無し", "なしです", "いません", "none", "n/a",
+                   "-", "ー", "―", "—", "–", "×"}
+
+# 括弧内（備考）の区切り文字では分割しない
+_SPLIT_RE = re.compile(r"((?:[（(][^（）()]*[）)]|[^,，、､;；・･\r\n])+)|([,，、､;；・･\r\n])")
+_NUMBERED_RE = re.compile(
+    r"^[(\[【]?\s*(?:受付番号|受付No\.?|No\.?|#)?\s*(\d+)\s*番?\s*[)\]】]?\s*[.:_\-]?\s*(.*)$",
+    re.IGNORECASE | re.DOTALL)
+
+
+def _match_key(s):
+    """全角/半角・大文字小文字・空白の違いを無視した照合用キー。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(s))).lower()
+
+
+_NONE_KEYS = {_match_key(w) for w in NO_SHARED_WORDS}
+
+
+class SharedTeamResolver:
+    """掛け持ち欄の記載を、出力対象のチーム名に照合する。
+
+    teams: [(受付番号, チーム名), ...]（出力するチームのみ）
+    excluded: 曲情報がない等で出力されないチーム（要確認の理由表示にだけ使う）
+    overrides: {記入元の受付番号: {元の記載: チーム名 / チーム名のリスト / ""(除外)}}
+    """
+
+    def __init__(self, teams, excluded=(), overrides=None):
+        self.names = {name for _, name in teams}
+        self.by_id = {entry_id_key(i): name for i, name in teams}
+        self.by_key = {}
+        for _, name in teams:
+            group = self.by_key.setdefault(_match_key(name), [])
+            if name not in group:
+                group.append(name)
+        self.excluded_ids = {entry_id_key(i) for i, _ in excluded}
+        self.excluded_keys = {_match_key(n) for _, n in excluded}
+        self.overrides, self.used_overrides = {}, set()
+        for entry_id, mapping in (overrides or {}).items():
+            if not isinstance(mapping, dict):
+                raise ValueError("受付番号「{}」の値は {{元の記載: チーム名}} の形で指定してください".format(entry_id))
+            for raw, target in mapping.items():
+                targets = target if isinstance(target, list) else [target]
+                resolved = []
+                for t in targets:
+                    if t is None or str(t).strip() == "":
+                        continue
+                    status, names, _ = self._match(str(t).strip())
+                    if status not in (ST_EXACT, ST_FIXED):
+                        raise ValueError("「{}」に該当するチームがありません".format(t))
+                    resolved.extend(names)
+                self.overrides[(entry_id_key(entry_id), _match_key(raw))] = (resolved, entry_id, raw)
+
+    # --- 1件の照合。(状態, チーム名リスト, 理由) を返す ---
+
+    def _match_name(self, text):
+        if text in self.names:
+            return ST_EXACT, [text], ""
+        group = self.by_key.get(_match_key(text), [])
+        if len(group) == 1:
+            return ST_FIXED, list(group), "全角半角・大文字小文字・空白の違い"
+        if group:
+            return ST_REVIEW, [], "表記違いの同名チームが複数ある"
+        return None
+
+    def _numbered(self, text):
+        m = _NUMBERED_RE.match(unicodedata.normalize("NFKC", text).strip())
+        return (entry_id_key(m.group(1)), m.group(2).strip()) if m else None
+
+    def _match(self, text):
+        hit = self._match_name(text)
+        if hit:
+            return hit
+        if _match_key(text) in _NONE_KEYS:
+            return ST_NONE, [], "掛け持ちなしの意味の記載"
+        numbered = self._numbered(text)
+        if numbered:
+            num, rest = numbered
+            owner = self.by_id.get(num)
+            if owner and not rest:
+                return ST_FIXED, [owner], "受付番号のみの記載"
+            if owner and (_match_key(rest) == _match_key(owner) or (
+                    owner.startswith("未定(No.") and rest.lower() in PLACEHOLDER_TEAM_NAMES)):
+                return ST_FIXED, [owner], "受付番号つきの記載（番号とチーム名が一致）"
+            if _match_key(rest) in self.by_key:
+                return ST_REVIEW, [], ("受付番号とチーム名が別のチームを指している" if owner
+                                       else "チーム名は一致するが、受付番号に該当するチームがない")
+            if owner:
+                return ST_REVIEW, [], "受付番号は実在するが、チーム名が一致しない"
+            if num in self.excluded_ids:
+                return ST_REVIEW, [], "曲情報がなく出力対象外のチームを指している"
+        if _match_key(text) in self.excluded_keys:
+            return ST_REVIEW, [], "曲情報がなく出力対象外のチームを指している"
+        return ST_REVIEW, [], "該当するチームがない"
+
+    def _match_spaced(self, text):
+        """「TEAM_A TEAM_B」のような空白区切り。全体が余りなくチーム名に分かれる場合だけ採用する。"""
+        words = text.split()
+        names, i = [], 0
+        while i < len(words):
+            for j in range(len(words), i, -1):
+                piece = " ".join(words[i:j])
+                if j - i == 1 and piece not in self.names and re.fullmatch(
+                        r"\d+", unicodedata.normalize("NFKC", piece)):
+                    continue  # 「TEAM 3」の3等を受付番号と誤解しない
+                status, found, _ = self._match(piece)
+                if status in (ST_EXACT, ST_FIXED):
+                    names.extend(found)
+                    i = j
+                    break
+            else:
                 break
-        else:
-            teams.append(cut_val)
-    # 重複除去（順序保持）
-    seen = set()
-    unique = []
-    for t in teams:
-        if t and t not in seen:
-            seen.add(t)
-            unique.append(t)
-    return ", ".join(unique)
+        if words and i == len(words):
+            return names
+        numbers = [unicodedata.normalize("NFKC", w) for w in words]
+        if len(words) > 1 and not self.names & set(words) and all(
+                re.fullmatch(r"\d+", n) and entry_id_key(n) in self.by_id for n in numbers):
+            return [self.by_id[entry_id_key(n)] for n in numbers]
+        return None
+
+    def _match_segment(self, text):
+        first = self._match(text)
+        if first[0] != ST_REVIEW:
+            return first
+        # 「チーム名/曲名」「チーム名（備考）」は前半で照合する
+        head = _cut_before_marker(text)
+        if head != text:
+            status, names, reason = self._match(head)
+            if status in (ST_EXACT, ST_FIXED):
+                rest = text[text.index(head) + len(head):]
+                mentioned = set()
+                for piece in re.split(r"[／/（）(),，、､;；・･\r\n]", rest):
+                    if piece.strip():
+                        s, found, _ = self._match(piece.strip())
+                        if s in (ST_EXACT, ST_FIXED):
+                            mentioned.update(found)
+                if mentioned - set(names):
+                    return ST_REVIEW, [], "1つの記載に複数のチームが含まれている"
+                if reason == "受付番号のみの記載" and not mentioned:
+                    return ST_REVIEW, [], "受付番号は実在するが、チーム名が一致しない"
+                return ST_FIXED, names, "曲名・備考つきの記載" + ("／" + reason if reason else "")
+            if reason != "該当するチームがない":
+                return ST_REVIEW, [], reason
+            return first
+        names = self._match_spaced(text)
+        if names:
+            return ST_FIXED, names, "空白区切りの複数記載"
+        return first
+
+    def candidates(self, text):
+        """要確認の記載について、番号・名前・類似度から候補を最大3件返す。"""
+        out = []
+        texts = [text, _cut_before_marker(text)]
+        for t in list(texts):
+            numbered = self._numbered(t)
+            if numbered:
+                if numbered[0] in self.by_id:
+                    out.append(self.by_id[numbered[0]])
+                if numbered[1]:
+                    texts.append(numbered[1])
+        for t in texts:
+            out.extend(self.by_key.get(_match_key(t), []))
+        for t in texts:
+            for key in difflib.get_close_matches(_match_key(t), list(self.by_key), n=3, cutoff=0.6):
+                out.extend(self.by_key[key])
+        return list(dict.fromkeys(out))[:3]
+
+    # --- セル・行単位の照合 ---
+
+    def _override(self, entry_id, text):
+        key = (entry_id_key(entry_id), _match_key(text))
+        if key not in self.overrides:
+            return None
+        self.used_overrides.add(key)
+        return ST_CONFIRMED, list(self.overrides[key][0]), "ユーザー確認済みの指定"
+
+    def _resolve_cell(self, entry_id, cell):
+        """1セルを [(元の記載, 状態, チーム名リスト, 理由), ...] に分解する。"""
+        parts = [m.group(0) for m in _SPLIT_RE.finditer(cell)]
+        # 括弧が閉じていない等で拾えない文字があっても、内容を落とさない
+        if "".join(parts) != cell:
+            parts = [cell]
+        out, i = [], 0
+        while i < len(parts):
+            if not parts[i].strip() or re.fullmatch(r"[,，、､;；・･\r\n]", parts[i]):
+                i += 1
+                continue
+            # チーム名自体が「、」等を含む場合があるため、長くつないだ形から順に試す
+            for j in range(len(parts), i, -1):
+                text = "".join(parts[i:j]).strip()
+                hit = self._override(entry_id, text)
+                if not hit:
+                    hit = self._match_segment(text) if j == i + 1 else self._match(text)
+                if hit[0] != ST_REVIEW or j == i + 1:
+                    out.append((text,) + tuple(hit))
+                    i = j
+                    break
+        return out
+
+    def resolve_row(self, entry_id, own_name, cells):
+        """1チーム分の掛け持ち欄を照合し、(出力文字列, 記録のリスト) を返す。"""
+        values, records = [], []
+        for cell in cells:
+            cell = str(cell).strip()
+            if not cell:
+                continue
+            for raw, status, names, reason in self._resolve_cell(entry_id, cell):
+                if own_name in names and status != ST_CONFIRMED:
+                    # 自分自身への参照は後工程で黙って無視されるため、ここで確認を促す
+                    status, reason = ST_REVIEW, "記入元と同じチームを指している"
+                    names = []
+                if status == ST_REVIEW:
+                    values.append(raw)
+                else:
+                    values.extend(names)
+                if status != ST_EXACT:
+                    cands = [c for c in self.candidates(raw) if c != own_name] if status == ST_REVIEW else []
+                    records.append({"受付番号": entry_id, "チーム名": own_name, "セル": cell, "元の記載": raw,
+                                    "状態": status, "修正後": ", ".join(names), "理由": reason,
+                                    "候補": ", ".join(cands)})
+        return ", ".join(dict.fromkeys(values)), records
+
+    def unused_overrides(self):
+        return [(v[1], v[2]) for k, v in self.overrides.items() if k not in self.used_overrides]
+
+
+def load_shared_overrides(arg):
+    """--shared-overrides の値（JSON文字列、またはJSONファイルのパス）を読み込む。"""
+    if not arg:
+        return {}
+    text = arg if arg.lstrip().startswith("{") else Path(arg).read_text(encoding="utf-8-sig")
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("{受付番号: {元の記載: チーム名}} の形で指定してください")
+    return data
 
 
 NAME_SIMILARITY_THRESHOLD = 0.85   # これ以上似ていれば表記揺れの可能性として警告
@@ -257,6 +452,7 @@ HDR_FILL = PatternFill("solid", start_color="1F3864")
 HDR_FONT = Font(color="FFFFFF", bold=True, name="Arial", size=11)
 NOTE_FILL = PatternFill("solid", start_color="E8F4FD")
 NOTE_FONT = Font(color="1A5276", italic=True, name="Arial", size=9)
+REVIEW_FILL = PatternFill("solid", start_color="FFF2CC")
 ALT_FILL  = PatternFill("solid", start_color="F5F5F5")
 THIN = Side(style="thin", color="BBBBBB")
 
@@ -284,7 +480,8 @@ def neutralize_formula_cell(cell):
         cell.data_type = "s"
 
 
-def write_excel(output_path, result_df, missing_ids, duplicate_suspects=None, similar_team_names=None):
+def write_excel(output_path, result_df, missing_ids, duplicate_suspects=None, similar_team_names=None,
+                shared_records=None):
     wb = Workbook()
     ws = wb.active
     ws.title = "出演チームリスト"
@@ -383,6 +580,28 @@ def write_excel(output_path, result_df, missing_ids, duplicate_suspects=None, si
         for i, w in enumerate(widths4, 1):
             ws4.column_dimensions[get_column_letter(i)].width = w
 
+    # 掛け持ち欄の自動修正・要確認の一覧（要確認を先頭にまとめる）
+    if shared_records:
+        ws5 = wb.create_sheet("掛け持ち照合チェック")
+        hdrs = ["状態", "記入元の受付番号", "記入元チーム", "セル全体の記載", "元の記載", "修正後", "理由", "候補"]
+        ws5.append(hdrs)
+        for rec in sorted(shared_records, key=lambda r: r["状態"] != ST_REVIEW):
+            ws5.append([rec["状態"], rec["受付番号"], rec["チーム名"], rec["セル"], rec["元の記載"],
+                        rec["修正後"], rec["理由"], rec["候補"]])
+        for ri, cells in enumerate(ws5.iter_rows(), 1):
+            for c in cells:
+                c.border = bdr()
+                if ri == 1:
+                    c.fill = HDR_FILL; c.font = HDR_FONT
+                    c.alignment = Alignment(horizontal="center")
+                    continue
+                c.fill = REVIEW_FILL if cells[0].value == ST_REVIEW else NOTE_FILL
+                c.font = Font(name="Arial", size=10)
+                c.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                neutralize_formula_cell(c)
+        for i, w in enumerate([12, 18, 22, 32, 24, 24, 40, 32], 1):
+            ws5.column_dimensions[get_column_letter(i)].width = w
+
     # Column widths (main sheet)
     for i, w in enumerate(COL_WIDTHS, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
@@ -408,7 +627,15 @@ def main():
                    help="掛け持ち列のプレフィックス（デフォルト: 掛け持ち）")
     p.add_argument("--col-timestamp", default="タイムスタンプ",
                    help="タイムスタンプ列の名前（デフォルト: タイムスタンプ）")
+    p.add_argument("--shared-overrides", default="",
+                   help="掛け持ち欄の確認結果。JSON文字列またはJSONファイルのパス。"
+                        "例: '{\"05\": {\"TEAM_X\": \"TEAM_A\", \"TEAM_Y\": \"\"}}'"
+                        "（記入元の受付番号 → 元の記載 → 正しいチーム名。空文字は除外、複数はリスト）")
     args = p.parse_args()
+    try:
+        shared_overrides = load_shared_overrides(args.shared_overrides)
+    except (OSError, ValueError) as e:
+        sys.exit("[ERROR] --shared-overrides を読み込めません: {}".format(e))
 
     # --- Load ---
     df_songs = read_csv_auto(args.songs)
@@ -448,8 +675,8 @@ def main():
     else:
         print("掛け持ち列なし（掛け持ちチーム列は空欄で出力します）")
 
-    # 掛け持ち列の名寄せで使う既知のチーム名一覧（リネーム前の生の値）
-    known_teams = {str(v).strip() for v in df_teams[team_col] if str(v).strip()}
+    # 列名の付け替え前に、掛け持ち欄の値を行ごとにまとめておく
+    df_teams["__shared__"] = [[row[c] for c in shared_cols] for _, row in df_teams.iterrows()]
 
     # --- Rename to canonical names ---
     df_songs = df_songs.rename(columns={id_col_s: "__id__", song_col: "曲名", artist_col: "アーティスト名"})
@@ -463,16 +690,11 @@ def main():
     df_teams["チーム名"] = [resolve_placeholder_name(n, i)
                            for n, i in zip(df_teams["チーム名"], df_teams["__id__"])]
 
-    # --- Merge shared team columns ---
-    df_teams["掛け持ちチーム"] = df_teams.apply(
-        lambda row: merge_shared_teams(row, shared_cols, known_teams), axis=1
-    )
-
     # --- Join（「01」と「1」等の表記差は照合キーで吸収し、出力は曲情報側の表記を使う） ---
     df_songs["__key__"] = df_songs["__id__"].map(entry_id_key)
     df_teams["__key__"] = df_teams["__id__"].map(entry_id_key)
     songs_slim = df_songs[["__key__", "__id__", "曲名", "アーティスト名"]]
-    teams_slim = df_teams[["__key__", "チーム名", "掛け持ちチーム", "希望時間帯"]]
+    teams_slim = df_teams[["__key__", "チーム名", "__shared__", "希望時間帯"]]
 
     merged = pd.merge(songs_slim, teams_slim, on="__key__", how="inner")
 
@@ -480,6 +702,20 @@ def main():
     matched_keys = set(merged["__key__"])
     missing_ids = sorted(i for d in (df_songs, df_teams)
                          for i, k in zip(d["__id__"], d["__key__"]) if k not in matched_keys)
+
+    # --- 掛け持ち欄の照合（後工程に存在するチームだけを相手にするため、結合後に行う） ---
+    excluded = [(i, n) for i, n, k in zip(df_teams["__id__"], df_teams["チーム名"], df_teams["__key__"])
+                if k not in matched_keys]
+    try:
+        resolver = SharedTeamResolver(list(zip(merged["__id__"], merged["チーム名"])), excluded, shared_overrides)
+    except ValueError as e:
+        sys.exit("[ERROR] --shared-overrides の指定が正しくありません: {}".format(e))
+    shared_values, shared_records = [], []
+    for entry_id, name, cells in zip(merged["__id__"], merged["チーム名"], merged["__shared__"]):
+        value, records = resolver.resolve_row(entry_id, name, cells)
+        shared_values.append(value)
+        shared_records.extend(records)
+    merged["掛け持ちチーム"] = shared_values
 
     # Final column order
     result = merged.rename(columns={"__id__": "受付番号"})
@@ -494,7 +730,7 @@ def main():
 
     duplicate_suspects = find_duplicate_suspects(result)
     similar_team_names = find_similar_team_names(result)
-    write_excel(out_path, result, missing_ids, duplicate_suspects, similar_team_names)
+    write_excel(out_path, result, missing_ids, duplicate_suspects, similar_team_names, shared_records)
 
     print("FORMATTER COMPLETE: {}".format(out_path))
     print("  {} チームを出力しました".format(len(result)))
@@ -511,7 +747,27 @@ def main():
         print("WARNING: 表記揺れの可能性があるチーム名が {} 組 → 「チーム名表記揺れチェック」シートを確認してください。"
               "掛け持ちチーム欄に影響する場合、dance-setlistスキル実行時に制約が静かに無視される恐れがあります".format(
             len(similar_team_names)))
-    print("次のステップ: このファイルを dance-setlist スキルの入力として使用できます")
+    def print_records(records):
+        for rec in records:
+            print("  - 受付番号{}「{}」の記載「{}」→ {}（{}）{}".format(
+                rec["受付番号"], rec["チーム名"], rec["元の記載"], rec["修正後"] or
+                ("未解決" if rec["状態"] == ST_REVIEW else "除外"), rec["理由"],
+                " 候補: " + rec["候補"] if rec["候補"] else ""))
+
+    review = [rec for rec in shared_records if rec["状態"] == ST_REVIEW]
+    fixed = [rec for rec in shared_records if rec["状態"] != ST_REVIEW]
+    if fixed:
+        print("掛け持ち欄の修正 {} 件（「掛け持ち照合チェック」シートに記録）:".format(len(fixed)))
+        print_records(fixed)
+    for entry_id, raw in resolver.unused_overrides():
+        print("WARNING: --shared-overrides の指定が使われませんでした（受付番号{}「{}」）。"
+              "受付番号と元の記載を確認してください".format(entry_id, raw))
+    if review:
+        print("WARNING: 掛け持ち欄に要確認の記載が {} 件あります → 「掛け持ち照合チェック」シート".format(len(review)))
+        print_records(review)
+        print("次のステップ: 要確認の相手チームをユーザーに確認し、--shared-overrides で指定して再実行してください")
+    else:
+        print("次のステップ: このファイルを dance-setlist スキルの入力として使用できます")
 
 
 if __name__ == "__main__":

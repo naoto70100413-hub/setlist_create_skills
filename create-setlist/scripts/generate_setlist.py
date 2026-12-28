@@ -98,20 +98,31 @@ def validate_shared_team_refs(teams):
     一致しない参照を (チーム名, 入力された参照, 近い候補またはNone) のリストで返す。"""
     names = [t["name"] for t in teams]
     name_set = set(names)
+    by_norm = {normalize_name_for_compare(n): n for n in names}  # 候補検索は大小・全半角を無視
     out = []
     for t in teams:
         for ref in t.get("shared_teams", []):
             if ref in name_set:
                 continue
-            close = difflib.get_close_matches(ref, names, n=1, cutoff=0.6)
-            out.append((t["name"], ref, close[0] if close else None))
+            close = difflib.get_close_matches(normalize_name_for_compare(ref), list(by_norm), n=1, cutoff=0.6)
+            out.append((t["name"], ref, by_norm[close[0]] if close else None))
     return out
 
 # ── Scheduling ───────────────────────────────────────────────────────────────
 
-def parse_shared(val):
+def parse_shared(val, known_names=()):
+    """カンマ区切りの掛け持ちチーム欄を分割する。チーム名自体がカンマを含む場合に
+    壊れないよう、known_names に一致する最長のまとまりを優先する。"""
     if not val or (isinstance(val, float) and math.isnan(val)): return []
-    return [t.strip() for t in str(val).split(",") if t.strip()]
+    parts, out, i = str(val).split(","), [], 0
+    while i < len(parts):
+        for j in range(len(parts), i, -1):
+            text = ",".join(parts[i:j]).strip()
+            if j == i + 1 or text in known_names:
+                if text: out.append(text)
+                i = j
+                break
+    return out
 
 def strip_trailing_notes(df):
     """format-setlist-input が出力するExcelは、データ行の後に空行1行を挟んで
@@ -1140,7 +1151,7 @@ def main():
                   .format(", ".join("{}(--col-*)".format(label) for _, label in missing_cols)))
 
     if "shared_teams_raw" in df.columns:
-        df["shared_teams"] = df["shared_teams_raw"].apply(parse_shared)
+        df["shared_teams"] = df["shared_teams_raw"].apply(parse_shared, known_names=set(df["name"]))
     else:
         df["shared_teams"] = [[] for _ in range(len(df))]
     if "entry_id" not in df.columns:
