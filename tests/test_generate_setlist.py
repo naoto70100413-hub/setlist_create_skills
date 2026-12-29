@@ -227,6 +227,49 @@ class ViolationCheckTest(unittest.TestCase):
         self.assertEqual(gs.check_shared_notes(ordered, durations, conflicts), [])
 
 
+class RemarkTest(unittest.TestCase):
+    """備考には守れなかった制約と要確認事項だけを載せる。"""
+
+    def _checks(self, prefs, durations=None):
+        ordered = ["A", "B", "C", "D"]
+        durations = durations or dict.fromkeys(ordered, 180)
+        schedule = gs.calc_schedule(gs.assign_blocks(ordered, 2), durations, "14:30")
+        return ordered, gs.build_pref_checks(ordered, prefs, {n: "原文" for n in prefs}, schedule, 2)
+
+    def test_satisfied_pref_is_not_written(self):
+        ordered, checks = self._checks({
+            "A": {"type": "first"}, "B": {"type": "between", "from": "14:30", "to": "15:00"},
+            "D": {"type": "show_last"}})
+        self.assertTrue(all(c["ok"] for c in checks))
+        self.assertFalse(any(gs.build_remarks(ordered, [], [], [], [], checks).values()))
+
+    def test_unmet_between_reports_both_directions(self):
+        ordered, checks = self._checks({
+            "A": {"type": "between", "from": "15:00", "to": "16:00"},
+            "D": {"type": "between", "from": "14:00", "to": "14:30"}})
+        remarks = gs.build_remarks(ordered, [], [], [], [], checks)
+        self.assertEqual(remarks["A"][0][0],
+                         "希望時間帯「原文」を満たせていません（実際 14:30-14:33、希望より約30分早い）")
+        self.assertIn("遅い", remarks["D"][0][0])
+
+    def test_unresolved_pref_detection(self):
+        for raw in (None, float("nan"), "", "なし", "特になし", "特に希望はありません。", "いつでもOKです"):
+            self.assertFalse(gs.is_unresolved_pref(None, raw), raw)
+        self.assertTrue(gs.is_unresolved_pref(None, "REWINDより先がいい"))
+        self.assertTrue(gs.is_unresolved_pref({"type": "before", "time": "15時"}, "15時まで"))
+        self.assertFalse(gs.is_unresolved_pref({"type": "none"}, "REWINDより先がいい"))
+        self.assertFalse(gs.is_unresolved_pref(None, "前半希望"))
+
+    @unittest.skipUnless(gs.HAS_ORTOOLS, "ortools が必要")
+    def test_cpsat_respects_between(self):
+        teams = [{"name": x, "preferred_time": None} for x in "ABCDEF"]
+        order = gs._cpsat_solve(
+            teams, dict.fromkeys("ABCDEF", 270), set(), 1, 0, set(), set(),
+            {"A": {"type": "between", "from": "14:39", "to": "14:41"}},
+            datetime(1900, 1, 1, 14, 30), time_limit_sec=5, hard_pref=True)
+        self.assertEqual(order[2], "A")  # 5分間隔なので 14:40 開始の3番目のみ可
+
+
 class CliIntegrationTest(unittest.TestCase):
     """実際にスクリプトをサブプロセスで実行し、CLI全体の挙動を検証する。"""
 
@@ -271,6 +314,59 @@ class CliIntegrationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(output_path.exists())
         self.assertIn("SETLIST COMPLETE", result.stdout)
+
+    HEADERS = ["受付番号", "出演順", "ブロック内番号", "出演開始時間", "チーム名", "曲名",
+               "アーティスト名", "出演時間", "入りはけ時間"]
+
+    def _write_input(self, **extra):
+        import pandas as pd
+        data = {"受付番号": ["01", "02", "03"], "チーム名": ["A", "B", "C"],
+                "曲名": ["s1", "s2", "s3"], "アーティスト名": ["ar1", "ar2", "ar3"]}
+        data.update(extra)
+        pd.DataFrame(data).to_excel(self.input_path, index=False)
+
+    def test_output_format_and_remarks(self):
+        from openpyxl import load_workbook
+        self._write_input(掛け持ちチーム=["B", "", ""], 希望時間帯=["前半", "特になし", "Aの近く"])
+        order = self.tmp_dir / "order.json"
+        order.write_text(json.dumps(["A", "B", "C"]), encoding="utf-8")
+        args = ["--duration-overrides", json.dumps({"A": 90, "B": 90, "C": 90}), "--n-blocks", "1",
+                "--fixed-order-file", str(order), "--notes", json.dumps({"C": ["曲未確定"]})]
+        result, out = self._run(args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        wb = load_workbook(out)
+        self.assertEqual(wb.sheetnames, ["セットリスト", "掛け持ちチェック"])
+        ws = wb["セットリスト"]
+        self.assertEqual([c.value for c in ws[1]], self.HEADERS + ["掛け持ちチーム1", "備考"])
+        self.assertEqual([c.value for c in ws[2]][:5], ["01", 1, "1-1", "10:00:00", "A"])
+        self.assertEqual(ws["K2"].value, "掛け持ち間隔不足: Bと0:00:30（基準40分）")
+        self.assertEqual(ws["A2"].fill.fgColor.rgb, "00FFF2CC")
+        self.assertEqual(ws["K4"].value, "曲未確定 / 希望時間帯「Aの近く」は自動判定できていないため要確認")
+        self.assertIsNone(ws["A4"].fill.fill_type)
+        self.assertEqual(ws.column_dimensions["K"].width, 55)
+
+    def test_reordered_excel_is_recalculated(self):
+        from openpyxl import load_workbook
+        base = ["--duration-overrides", json.dumps({"A": 90, "B": 60, "C": 90}), "--n-blocks", "2"]
+        result, out = self._run(base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        wb = load_workbook(out); ws = wb["セットリスト"]
+        rows = [r for r in range(2, ws.max_row + 1) if ws.cell(r, 5).value != "チーム名"]
+        for r, name in zip(rows, ["C", "B", "A"]):
+            ws.cell(r, 5).value = name
+        edited = self.tmp_dir / "edited.xlsx"; wb.save(edited)
+        result, out = self._run(base + ["--fixed-order-file", str(edited)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ws = load_workbook(out)["セットリスト"]
+        self.assertEqual([ws.cell(r, 5).value for r in rows], ["C", "B", "A"])
+        self.assertEqual(ws.cell(rows[1], 4).value, "10:02:00")
+
+    def test_unknown_team_in_notes_fails(self):
+        result, out = self._run(["--duration-overrides", json.dumps({"A": 90, "B": 90, "C": 90}),
+                                 "--notes", json.dumps({"Z": ["x"]})])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--notes", result.stderr)
+        self.assertFalse(out.exists())
 
     def test_duplicate_team_name_fails(self):
         import pandas as pd
