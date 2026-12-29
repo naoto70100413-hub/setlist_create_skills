@@ -212,8 +212,8 @@ class ViolationCheckTest(unittest.TestCase):
         self.assertEqual(len(violations), 1)
 
     def test_check_violations_none_when_gap_sufficient(self):
-        ordered = ["A", "B"]
-        durations = {"A": 3600, "B": 60}
+        ordered = ["A", "x", "B"]
+        durations = {"A": 60, "x": 3600, "B": 60}
         conflicts = {frozenset(["A", "B"])}
         self.assertEqual(gs.check_violations(ordered, durations, conflicts), [])
 
@@ -221,10 +221,71 @@ class ViolationCheckTest(unittest.TestCase):
         # IDEAL_SHARED_GAP_SEC == MIN_SHARED_GAP_SEC(40分) なので
         # 「最低は満たすが目安未達」の中間状態は存在しない。
         self.assertEqual(gs.IDEAL_SHARED_GAP_SEC, gs.MIN_SHARED_GAP_SEC)
-        ordered = ["A", "B"]
-        durations = {"A": 3000, "B": 60}  # 掛け持ち間隔は40分超
+        ordered = ["A", "x", "B"]
+        durations = {"A": 60, "x": 3000, "B": 60}  # 掛け持ち間隔は40分超
         conflicts = {frozenset(["A", "B"])}
         self.assertEqual(gs.check_shared_notes(ordered, durations, conflicts), [])
+
+
+class ExtendedBreakTest(unittest.TestCase):
+    """休憩は10分以上15分未満が必須。掛け持ち間隔のためだけに20分未満まで延長できる。"""
+    ORDER = ["A", "x", "B", "y"]
+    CONFLICTS = {frozenset(["A", "B"])}
+
+    def _durations(self, x):
+        return {"A": 60, "x": x, "B": 60, "y": 60}
+
+    def _breaks(self, order, durations, n_blocks, extended):
+        sched = gs.calc_schedule(gs.assign_blocks(order, n_blocks), durations, "10:00", extended)
+        return [e["duration_sec"] for e in sched if e["type"] == "break"], sched
+
+    def test_extended_break_is_15_to_under_20_minutes(self):
+        for x in range(0, 600, 7):
+            breaks, _ = self._breaks(self.ORDER, self._durations(x), 2, {2})
+            self.assertGreaterEqual(breaks[0], 900)
+            self.assertLess(breaks[0], 1200)
+
+    def test_not_extended_when_gap_is_sufficient(self):
+        self.assertEqual(gs.choose_extended_breaks(
+            self.ORDER, self._durations(1800), self.CONFLICTS, 2, "10:00"), frozenset())
+
+    def test_extended_when_it_resolves_violation(self):
+        d = self._durations(1440)
+        ext = gs.choose_extended_breaks(self.ORDER, d, self.CONFLICTS, 2, "10:00")
+        self.assertEqual(ext, {2})
+        _, sched = self._breaks(self.ORDER, d, 2, ext)
+        self.assertGreaterEqual(gs.real_gap(sched, "A", "B"), gs.MIN_SHARED_GAP_SEC)
+
+    def test_not_extended_when_it_cannot_resolve_violation(self):
+        self.assertEqual(gs.choose_extended_breaks(
+            self.ORDER, self._durations(60), self.CONFLICTS, 2, "10:00"), frozenset())
+
+    def test_extends_only_minimum_number_of_breaks(self):
+        # A-B 間に休憩が2回挟まるが、1回の延長で足りる
+        order = ["A", "x", "B"]
+        d = {"A": 60, "x": 600, "B": 60}
+        breaks, sched = self._breaks(order, d, 3, ())
+        self.assertLess(gs.real_gap(sched, "A", "B"), gs.MIN_SHARED_GAP_SEC)
+        ext = gs.choose_extended_breaks(order, d, self.CONFLICTS, 3, "10:00")
+        self.assertEqual(len(ext), 1)
+
+    def test_elapsed_gap_matches_real_gap(self):
+        order, d = ["A", "x", "B"], {"A": 200, "x": 300, "B": 60}
+        sched = gs.calc_schedule([order], d, "10:00")
+        self.assertEqual(gs.elapsed_gap(order, "A", "B", d), gs.real_gap(sched, "A", "B"))
+
+    @unittest.skipUnless(gs.HAS_ORTOOLS, "ortools が必要")
+    def test_cpsat_hard_gap_holds_in_final_schedule(self):
+        # 間隔を「開始→開始」で測ると、出演時間の分だけ40分に届かない解が混ざる
+        names = ["T{}".format(i) for i in range(12)]
+        teams = [{"name": n, "preferred_time": ""} for n in names]
+        d = {n: 240 + 13 * i for i, n in enumerate(names)}
+        conflicts = {frozenset(p) for p in (("T0", "T1"), ("T2", "T3"), ("T4", "T5"))}
+        order = gs.greedy_schedule(teams, d, conflicts, n_blocks=4, break_sec=600,
+                                   start_dt=datetime(1900, 1, 1, 10, 0), time_limit_sec=20,
+                                   hard_min_shared_gap=True)
+        sched = gs.calc_schedule(gs.assign_blocks(order, 4), d, "10:00")
+        self.assertEqual(gs.check_violations(order, d, conflicts, schedule=sched), [])
 
 
 class CliIntegrationTest(unittest.TestCase):
@@ -271,6 +332,42 @@ class CliIntegrationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(output_path.exists())
         self.assertIn("SETLIST COMPLETE", result.stdout)
+
+    def _run_shared_pair(self, seconds):
+        """A-B が掛け持ち、3チームを3ブロックに分ける（最長でも A, C, B の並び）。"""
+        import pandas as pd
+        pd.DataFrame({
+            "受付番号": ["01", "02", "03"],
+            "チーム名": ["A", "B", "C"],
+            "曲名": ["s1", "s2", "s3"],
+            "アーティスト名": ["ar1", "ar2", "ar3"],
+            "掛け持ちチーム": ["B", "A", ""],
+        }).to_excel(self.input_path, index=False)
+        overrides = json.dumps({"A": 60, "B": 60, "C": seconds})
+        result, output_path = self._run([
+            "--duration-overrides", overrides, "--n-blocks", "3", "--time-limit-sec", "10",
+            "--hard-pref", "--hard-min-shared-gap", "--hard-similarity"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout, output_path
+
+    def test_break_not_extended_when_strict_solution_exists(self):
+        out, _ = self._run_shared_pair(1200)
+        self.assertIn("warn=0", out)
+        self.assertIn("extended_breaks=0", out)
+
+    def test_break_extended_only_as_needed_and_reported(self):
+        from openpyxl import load_workbook
+        out, output_path = self._run_shared_pair(600)
+        self.assertIn("warn=0", out)
+        self.assertIn("extended_breaks=1", out)
+        self.assertIn("NOTICE: break before block", out)
+        cells = [str(c) for row in load_workbook(output_path)["セットリスト"].values for c in row]
+        self.assertEqual(sum("ブロック間休憩を" in c for c in cells), 1)
+
+    def test_break_not_extended_when_it_would_not_help(self):
+        out, _ = self._run_shared_pair(60)
+        self.assertIn("extended_breaks=0", out)
+        self.assertIn("WARNING: 1 conflict(s)", out)
 
     def test_duplicate_team_name_fails(self):
         import pandas as pd

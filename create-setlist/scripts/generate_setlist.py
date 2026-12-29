@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """dance-setlist: ダンスイベントセットリスト生成スクリプト"""
+import itertools
 import os, sys
 os.environ.setdefault('PYTHONIOENCODING', 'utf-8')
 import argparse, difflib, json, math, random, time, unicodedata
@@ -262,12 +263,21 @@ SHARED_WEIGHT         = 200
 MIN_SIMILARITY_GAP    = 2     # 曲・アーティストは最低2組空ける
 SIMILARITY_WEIGHT     = 40
 PREF_WEIGHT           = 5
+# ブロック間休憩は「10分以上15分未満」が必須（最優先）。掛け持ち間隔をどうしても
+# 確保できない場合に限り、個別の休憩を5分延長して「20分未満」まで許す。
+# 次ブロックの開始は5分刻みなので、取り得る休憩は通常(10分台前半)か+5分の2通りになる。
+BREAK_EXTENSION_SEC   = 300
+# 出演順を再探索するときの延長1回あたりのペナルティ。掛け持ち間隔の次に重く、
+# 曲・アーティストや希望時間帯のために休憩が延長されることがないようにする。
+BREAK_EXTENSION_PENALTY = 12000
 PREF_DEADLINE_DECAY_SEC = 3600   # 指定時刻(before/after)を外れた場合、1時間ズレで実質0点まで減衰
 
 def elapsed_gap(ordered, a, b, durations, boundaries=(), break_sec=0):
     ia, ib = ordered.index(a), ordered.index(b)
     if ia > ib: ia, ib = ib, ia
+    # real_gap と同じく「先のチームの出演終了 → 後のチームの出演開始」で測る
     gap = sum(durations.get(ordered[i], 0) + TEAM_INTERVAL_SEC for i in range(ia, ib))
+    gap -= durations.get(ordered[ia], 0)
     # a-b の間にブロックの休憩が挟まる場合、その分の時間も間隔に加算する
     # （休憩は最低10分は確保される前提で見積もる）
     crossed = sum(1 for p in boundaries if ia < p <= ib)
@@ -382,7 +392,7 @@ def greedy_schedule_heuristic(teams, durations, conflicts, n_blocks=1, break_sec
 #   - team_at_rank[r] / rank_of_team[i]: 出演順(rank)とチームの相互変換（順列）
 #   - dur_at_rank[r]:  rank r にいるチームの所要時間（AddElementで参照）
 #   - start_at_rank[r]: rank r の開始時刻（秒。累積和で計算、ブロック休憩は
-#     compute_block_boundaries と同じ位置で break_sec を加算する近似値）
+#     compute_block_boundaries と同じ位置で休憩を加算し、5分刻みに切り上げる）
 #   - start_of_team[i]: チーム i の開始時刻（rank_of_team 経由でElement参照）
 # これにより「掛け持ちペアの間隔」「曲/アーティストの順位差」「希望時間帯との
 # 距離」を全てteam_at_rank/rank_of_teamの整数変数から一意に計算できる。
@@ -391,7 +401,7 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
                             song_pairs, artist_pairs, prefs, start_dt,
                             time_limit_sec, num_workers,
                             hard_min_shared_gap, hard_similarity, hard_pref,
-                            shared_ideal_off):
+                            shared_ideal_off, allow_extended_breaks=False):
     names = [t["name"] for t in teams]
     n = len(names)
     idx = {name: i for i, name in enumerate(names)}
@@ -413,7 +423,8 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
 
     # 5分丸めにより休憩1回あたり最大300秒(5分)の余白が追加され得るため、
     # ブロック境界の数だけ余白を見込んでおく（過小だとINFEASIBLEになる）。
-    horizon = sum(dur_list) + TEAM_INTERVAL_SEC * n + (break_sec + 300) * len(boundaries) + 10
+    horizon = sum(dur_list) + TEAM_INTERVAL_SEC * n + (
+        break_sec + 300 + BREAK_EXTENSION_SEC) * len(boundaries) + 10
 
     # 真夜中からの秒数（開始時刻が分かる場合のみ）。休憩終了時刻の5分丸めは
     # 「絶対時刻の分」に依存するため、相対秒数だけでは再現できない。
@@ -421,17 +432,23 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
     if start_dt is not None:
         midnight_offset = start_dt.hour * 3600 + start_dt.minute * 60 + start_dt.second
 
+    # rank r の直前の休憩を延長するか（allow_extended_breaks 時のみ使う）
+    extension_vars = {}
+    if allow_extended_breaks:
+        extension_vars = {r: model.NewBoolVar("ext_{}".format(r)) for r in boundaries}
+
     start_at_rank = [model.NewIntVar(0, horizon, "sar_{}".format(r)) for r in range(n)]
     model.Add(start_at_rank[0] == 0)
     for r in range(1, n):
         if r not in boundary_set:
             model.Add(start_at_rank[r] == start_at_rank[r - 1] + dur_at_rank[r - 1] + TEAM_INTERVAL_SEC)
             continue
+        extension = BREAK_EXTENSION_SEC * extension_vars[r] if r in extension_vars else 0
         rel_break_start = model.NewIntVar(0, horizon, "relbs_{}".format(r))
         model.Add(rel_break_start == start_at_rank[r - 1] + dur_at_rank[r - 1] + TEAM_INTERVAL_SEC)
         if midnight_offset is None:
             # 開始時刻が不明な場合は従来通り固定break_secで近似する。
-            model.Add(start_at_rank[r] == rel_break_start + break_sec)
+            model.Add(start_at_rank[r] == rel_break_start + break_sec + extension)
             continue
         # 最終出力(round_up_5)と一致させる: 休憩開始+最低休憩時間の「絶対秒数」を
         # 300秒(5分)単位に切り上げる。300は60の倍数のため、round_up_5が行う
@@ -449,13 +466,13 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
         model.Add(pad == 300 - rem300).OnlyEnforceIf(is_exact.Not())
         abs_break_end = model.NewIntVar(0, horizon + midnight_offset + 400, "abe_{}".format(r))
         model.Add(abs_break_end == abs_x + pad)
-        model.Add(start_at_rank[r] == abs_break_end - midnight_offset)
+        model.Add(start_at_rank[r] == abs_break_end - midnight_offset + extension)
 
     start_of_team = [model.NewIntVar(0, horizon, "sot_{}".format(i)) for i in range(n)]
     for i in range(n):
         model.AddElement(rank_of_team[i], start_at_rank, start_of_team[i])
 
-    objective_terms = []
+    objective_terms = [(-BREAK_EXTENSION_PENALTY, v) for v in extension_vars.values()]
 
     # 1. 掛け持ち間隔（最優先）: 40分未満は強く回避しつつ、40分到達を目指す。
     #    さらに「一番厳しいペア」を直接押し上げる項を加え、片方だけ40分に達し
@@ -464,10 +481,11 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
     for pair in conflicts:
         a, b = list(pair)
         ia, ib = idx[a], idx[b]
-        diff = model.NewIntVar(-horizon, horizon, "diff_{}_{}".format(a, b))
-        model.Add(diff == start_of_team[ia] - start_of_team[ib])
+        # real_gap と同じく「先のチームの出演終了 → 後のチームの出演開始」で測る
         gap = model.NewIntVar(0, horizon, "gap_{}_{}".format(a, b))
-        model.AddAbsEquality(gap, diff)
+        model.AddMaxEquality(gap, [
+            start_of_team[ia] - start_of_team[ib] - dur_list[ib],
+            start_of_team[ib] - start_of_team[ia] - dur_list[ia]])
         gap_vars.append(gap)
         if hard_min_shared_gap:
             model.Add(gap >= MIN_SHARED_GAP_SEC)
@@ -608,7 +626,7 @@ def _cpsat_solve(teams, durations, conflicts, n_blocks, break_sec,
                   song_pairs, artist_pairs, pref_overrides, start_dt,
                   time_limit_sec=60, num_workers=8,
                   hard_min_shared_gap=False, hard_similarity=False, hard_pref=False,
-                  shared_ideal_off=False):
+                  shared_ideal_off=False, allow_extended_breaks=False):
     names = [t["name"] for t in teams]
     n = len(names)
     if n == 0:
@@ -638,7 +656,7 @@ def _cpsat_solve(teams, durations, conflicts, n_blocks, break_sec,
         result, status = _cpsat_build_and_solve(
             teams, durations, conflicts, n_blocks, break_sec, song_pairs, artist_pairs,
             prefs, start_dt, time_limit_sec, num_workers,
-            g_i, s_i, p_i, shared_ideal_off)
+            g_i, s_i, p_i, shared_ideal_off, allow_extended_breaks)
         if result is not None:
             if attempt_i > 0:
                 relaxed = []
@@ -657,7 +675,7 @@ def greedy_schedule(teams, durations, conflicts, n_blocks=1, break_sec=0,
                      song_pairs=frozenset(), artist_pairs=frozenset(),
                      pref_overrides=None, start_dt=None, randomize=False,
                      time_limit_sec=60, hard_min_shared_gap=False, hard_similarity=False,
-                     hard_pref=False, shared_ideal_off=False):
+                     hard_pref=False, shared_ideal_off=False, allow_extended_breaks=False):
     """出演順を決定する。ortools(CP-SAT)が使えれば厳密探索を優先し、
     使えない/失敗した場合は貪欲法(greedy_schedule_heuristic)にフォールバックする。"""
     if HAS_ORTOOLS:
@@ -668,7 +686,8 @@ def greedy_schedule(teams, durations, conflicts, n_blocks=1, break_sec=0,
                                    hard_min_shared_gap=hard_min_shared_gap,
                                    hard_similarity=hard_similarity,
                                    hard_pref=hard_pref,
-                                   shared_ideal_off=shared_ideal_off)
+                                   shared_ideal_off=shared_ideal_off,
+                                   allow_extended_breaks=allow_extended_breaks)
             if result is not None:
                 return result
             sys.stderr.write("[CP-SAT] 実行可能解が見つからなかったため貪欲法にフォールバックします"
@@ -678,6 +697,8 @@ def greedy_schedule(teams, durations, conflicts, n_blocks=1, break_sec=0,
             sys.stderr.write("[CP-SAT Error] {} → 貪欲法にフォールバックします\n".format(e))
     else:
         sys.stderr.write("[Info] ortools が未インストールのため貪欲法（近似解）を使用します\n")
+    if allow_extended_breaks:
+        break_sec += BREAK_EXTENSION_SEC
     return greedy_schedule_heuristic(teams, durations, conflicts, n_blocks, break_sec,
                                       song_pairs, artist_pairs, pref_overrides, start_dt, randomize)
 
@@ -706,15 +727,18 @@ def next_team_start(prev_start, prev_duration_sec, interval_sec=TEAM_INTERVAL_SE
     この関数はブロック内の2番目以降のチームにのみ使う。"""
     return prev_start + timedelta(seconds=prev_duration_sec + interval_sec)
 
-def calc_schedule(blocks, durations, start_time_str):
+def calc_schedule(blocks, durations, start_time_str, extended_breaks=()):
+    """extended_breaks: 直前の休憩を5分延長するブロック番号(1始まり)の集合。"""
     current = datetime.strptime(start_time_str, "%H:%M")
     schedule = []
     for block_idx, block in enumerate(blocks):
         if block_idx > 0:
             break_start = current
             # 休憩は最低10分確保しつつ、次ブロックの開始は5分刻みに切り上げる
-            # （切り上げ幅は最大4分のため、実際の休憩時間は10〜14分に収まる）
+            # （切り上げ幅は5分未満のため、休憩時間は必ず10分以上15分未満になる）
             break_end = round_up_5(break_start + timedelta(minutes=MIN_BREAK_MINUTES))
+            if block_idx + 1 in extended_breaks:
+                break_end += timedelta(seconds=BREAK_EXTENSION_SEC)
             schedule.append({"type":"break","block":block_idx+1,
                 "start":break_start,"end":break_end,
                 "duration_sec":int((break_end-break_start).total_seconds())})
@@ -743,6 +767,33 @@ def check_violations(ordered, durations, conflicts, schedule=None):
             if g < MIN_SHARED_GAP_SEC:
                 out.append({"team_a":a,"team_b":b,"gap_sec":g,"gap_str":str(timedelta(seconds=g))})
     return out
+
+def choose_extended_breaks(ordered, durations, conflicts, n_blocks, start_time_str):
+    """出演順を変えずに、掛け持ち間隔の違反件数を最も減らせる最小限の休憩延長を選ぶ。
+    延長しても違反件数が減らない場合は空集合（＝全休憩が10分以上15分未満）を返す。"""
+    blocks = assign_blocks(ordered, n_blocks)
+
+    def violations_with(extended):
+        schedule = calc_schedule(blocks, durations, start_time_str, extended)
+        return check_violations(ordered, durations, conflicts, schedule=schedule)
+
+    base = violations_with(())
+    if not base:
+        return frozenset()
+    # 違反ペアの間に挟まる休憩だけが候補。延長で違反が増えることはないため、
+    # 全候補を延長したときの件数が到達可能な最小値になる。
+    block_of = {name: i + 1 for i, block in enumerate(blocks) for name in block}
+    candidates = set()
+    for v in base:
+        lo, hi = sorted((block_of[v["team_a"]], block_of[v["team_b"]]))
+        candidates.update(range(lo + 1, hi + 1))
+    best = len(violations_with(candidates))
+    if best == len(base):
+        return frozenset()
+    for size in range(1, len(candidates) + 1):
+        for combo in itertools.combinations(sorted(candidates), size):
+            if len(violations_with(combo)) == best:
+                return frozenset(combo)
 
 def check_shared_notes(ordered, durations, conflicts, schedule=None):
     """掛け持ち間隔が最低ライン(40分)は満たすが基本目標には届いていないペアを抽出する。
@@ -1259,8 +1310,30 @@ def main():
                                    hard_similarity=args.hard_similarity,
                                    hard_pref=args.hard_pref,
                                    shared_ideal_off=args.shared_ideal_off)
+
+    def shared_violation_count(order, extended):
+        schedule = calc_schedule(assign_blocks(order, n_blocks), durations, args.start_time, extended)
+        return len(check_violations(order, durations, conflicts, schedule=schedule))
+
+    # 休憩10分以上15分未満のままでは掛け持ち間隔を確保できない場合に限り、延長を検討する。
+    # まず同じ出演順で延長を試し、それでも違反が残れば延長を許した出演順を再探索する。
+    extended_breaks = choose_extended_breaks(ordered, durations, conflicts, n_blocks, args.start_time)
+    remaining = shared_violation_count(ordered, extended_breaks)
+    if remaining and n_blocks > 1 and not args.fixed_order_file:
+        # 延長は掛け持ち間隔のためだけに許すので、他の制約はソフト制約として扱う
+        alt = greedy_schedule(teams, durations, conflicts, n_blocks=n_blocks, break_sec=MIN_BREAK_MINUTES * 60,
+                              song_pairs=song_pairs, artist_pairs=artist_pairs,
+                              pref_overrides=pref_overrides, start_dt=start_dt,
+                              randomize=(args.seed is not None),
+                              time_limit_sec=args.time_limit_sec,
+                              hard_min_shared_gap=True,
+                              shared_ideal_off=args.shared_ideal_off,
+                              allow_extended_breaks=True)
+        alt_extended = choose_extended_breaks(alt, durations, conflicts, n_blocks, args.start_time)
+        if shared_violation_count(alt, alt_extended) < remaining:
+            ordered, extended_breaks = alt, alt_extended
     blocks = assign_blocks(ordered, n_blocks)
-    schedule = calc_schedule(blocks, durations, args.start_time)
+    schedule = calc_schedule(blocks, durations, args.start_time, extended_breaks)
     violations = check_violations(ordered, durations, conflicts, schedule=schedule)
     shared_notes = check_shared_notes(ordered, durations, conflicts, schedule=schedule)
     song_violations = check_similarity_violations(ordered, song_pairs)
@@ -1269,6 +1342,11 @@ def main():
     raw_pref_text = {t["name"]: t.get("preferred_time") for t in teams}
     remarks = build_remarks(ordered, prefs, violations, shared_notes, song_violations, artist_violations,
                              schedule=schedule, raw_pref_text=raw_pref_text, n_blocks=n_blocks)
+    extended_entries = [e for e in schedule if e["type"] == "break" and e["block"] in extended_breaks]
+    for e in extended_entries:
+        remarks[blocks[e["block"] - 1][0]].append((
+            "直前のブロック間休憩を{}に延長（通常10分以上15分未満、掛け持ち間隔の確保のため）".format(
+                fmt_dur(e["duration_sec"])), "note"))
     pref_checks = build_pref_checks(ordered, prefs, raw_pref_text, schedule, n_blocks)
 
     wb = Workbook()
@@ -1291,6 +1369,9 @@ def main():
     print("  Teams:{} Blocks:{}".format(len(teams), n_blocks))
     if team_entries:
         print("  End time: {}".format(fmt_time(team_entries[-1]["end"])))
+    for e in extended_entries:
+        print("NOTICE: break before block {} extended to {} (to secure shared-member gaps)".format(
+            e["block"], fmt_dur(e["duration_sec"])))
     if violations:
         print("WARNING: {} conflict(s):".format(len(violations)))
         for v in violations:
@@ -1309,8 +1390,9 @@ def main():
         min_shared_gap = min(real_gap(schedule, *list(pair)) for pair in conflicts)
     else:
         min_shared_gap = None
-    print("QUALITY_SUMMARY: warn={} note={} min_shared_gap_sec={}".format(
-        warn_count, note_count, min_shared_gap if min_shared_gap is not None else "NA"))
+    print("QUALITY_SUMMARY: warn={} note={} min_shared_gap_sec={} extended_breaks={}".format(
+        warn_count, note_count, min_shared_gap if min_shared_gap is not None else "NA",
+        len(extended_entries)))
     if missing:
         print("WARNING: {} song(s) not found".format(len(missing)))
 
