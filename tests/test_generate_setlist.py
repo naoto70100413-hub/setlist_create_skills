@@ -248,9 +248,9 @@ class RemarkTest(unittest.TestCase):
             "A": {"type": "between", "from": "15:00", "to": "16:00"},
             "D": {"type": "between", "from": "14:00", "to": "14:30"}})
         remarks = gs.build_remarks(ordered, [], [], [], [], checks)
-        self.assertEqual(remarks["A"][0][0],
+        self.assertEqual(remarks["A"][0]["text"],
                          "希望時間帯「原文」を満たせていません（実際 14:30-14:33、希望より約30分早い）")
-        self.assertIn("遅い", remarks["D"][0][0])
+        self.assertIn("遅い", remarks["D"][0]["text"])
 
     def test_unresolved_pref_detection(self):
         for raw in (None, float("nan"), "", "なし", "特になし", "特に希望はありません。", "いつでもOKです"):
@@ -306,7 +306,7 @@ class CliIntegrationTest(unittest.TestCase):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def _run(self, extra_args):
-        output_path = self.tmp_dir / "output.xlsx"
+        output_path = self.tmp_dir / "output.json"
         cmd = [sys.executable, "-I", str(SCRIPT_PATH),
                "--input", str(self.input_path), "--start-time", "10:00",
                "--output", str(output_path)] + extra_args
@@ -331,9 +331,6 @@ class CliIntegrationTest(unittest.TestCase):
         self.assertTrue(output_path.exists())
         self.assertIn("SETLIST COMPLETE", result.stdout)
 
-    HEADERS = ["受付番号", "出演順", "ブロック内番号", "出演開始時間", "チーム名", "曲名",
-               "アーティスト名", "出演時間", "入りはけ時間"]
-
     def _write_input(self, **extra):
         import pandas as pd
         data = {"受付番号": ["01", "02", "03"], "チーム名": ["A", "B", "C"],
@@ -341,48 +338,27 @@ class CliIntegrationTest(unittest.TestCase):
         data.update(extra)
         pd.DataFrame(data).to_excel(self.input_path, index=False)
 
-    def test_output_format_and_remarks(self):
-        from openpyxl import load_workbook
+    def test_result_data(self):
         self._write_input(掛け持ちチーム=["B", "", ""], 希望時間帯=["前半", "特になし", "Aの近く"])
         order = self.tmp_dir / "order.json"
         order.write_text(json.dumps(["A", "B", "C"]), encoding="utf-8")
-        args = ["--duration-overrides", json.dumps({"A": 90, "B": 90, "C": 90}), "--n-blocks", "1",
-                "--fixed-order-file", str(order), "--notes", json.dumps({"C": ["曲未確定"]})]
-        result, out = self._run(args)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        wb = load_workbook(out)
-        self.assertEqual(wb.sheetnames, ["セットリスト", "掛け持ちチェック"])
-        ws = wb["セットリスト"]
-        self.assertEqual([c.value for c in ws[1]], self.HEADERS + ["掛け持ちチーム1", "備考"])
-        self.assertEqual([c.value for c in ws[2]][:5], ["01", 1, "1-1", "10:00:00", "A"])
-        self.assertEqual(ws["K2"].value, "掛け持ち間隔不足: Bと0:00:30（基準40分）")
-        self.assertEqual(ws["A2"].fill.fgColor.rgb, "00FFF2CC")
-        self.assertEqual(ws["K4"].value, "曲未確定 / 希望時間帯「Aの近く」は自動判定できていないため要確認")
-        self.assertIsNone(ws["A4"].fill.fill_type)
-        self.assertEqual(ws.column_dimensions["K"].width, 55)
-
-    def test_reordered_excel_is_recalculated(self):
-        from openpyxl import load_workbook
-        base = ["--duration-overrides", json.dumps({"A": 90, "B": 60, "C": 90}), "--n-blocks", "2"]
-        result, out = self._run(base)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        wb = load_workbook(out); ws = wb["セットリスト"]
-        rows = [r for r in range(2, ws.max_row + 1) if ws.cell(r, 5).value != "チーム名"]
-        for r, name in zip(rows, ["C", "B", "A"]):
-            ws.cell(r, 5).value = name
-        edited = self.tmp_dir / "edited.xlsx"; wb.save(edited)
-        result, out = self._run(base + ["--fixed-order-file", str(edited)])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        ws = load_workbook(out)["セットリスト"]
-        self.assertEqual([ws.cell(r, 5).value for r in rows], ["C", "B", "A"])
-        self.assertEqual(ws.cell(rows[1], 4).value, "10:02:00")
-
-    def test_unknown_team_in_notes_fails(self):
         result, out = self._run(["--duration-overrides", json.dumps({"A": 90, "B": 90, "C": 90}),
-                                 "--notes", json.dumps({"Z": ["x"]})])
+                                 "--n-blocks", "1", "--fixed-order-file", str(order)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        a, b, c = data["teams"]
+        self.assertEqual((a["entry_id"], a["start"], a["shared_teams"]), ("01", "10:00:00", ["B"]))
+        self.assertEqual(a["remarks"], [{"text": "掛け持ち間隔不足: Bと0:00:30（基準40分）",
+                                         "severity": "warn", "kind": "shared_gap"}])
+        self.assertEqual([r["kind"] for r in c["remarks"]], ["unresolved_pref"])
+        self.assertEqual(data["shared_checks"][0]["ok"], False)
+
+    def test_xlsx_output_is_rejected(self):
+        cmd = [sys.executable, "-I", str(SCRIPT_PATH), "--input", str(self.input_path),
+               "--start-time", "10:00", "--output", str(self.tmp_dir / "x.xlsx")]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("--notes", result.stderr)
-        self.assertFalse(out.exists())
+        self.assertIn("export-setlist-excel", result.stderr)
 
     def test_duplicate_team_name_fails(self):
         import pandas as pd

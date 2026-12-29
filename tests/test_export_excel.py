@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""export-setlist-excel のテスト。create-setlist との受け渡しも通しで確認する。"""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import pandas as pd
+from openpyxl import load_workbook
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CREATE = REPO_ROOT / "create-setlist" / "scripts" / "generate_setlist.py"
+EXPORT = REPO_ROOT / "export-setlist-excel" / "scripts" / "export_excel.py"
+DURATIONS = json.dumps({"=F!DL": 90, "B": 60, "C": 90})
+
+
+def run(script, *args):
+    return subprocess.run([sys.executable, "-I", str(script), *map(str, args)],
+                          capture_output=True, text=True, timeout=60)
+
+
+class ExportTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.input = self.dir / "input.csv"
+        pd.DataFrame({
+            "受付番号": ["01", "02", "03"], "チーム名": ["=F!DL", "B", "C"],
+            "曲名": ["s1", "s2", "s3"], "アーティスト名": ["ar1", "ar2", "ar3"],
+            "掛け持ちチーム": ["B", "", ""], "希望時間帯": ["前半", "特になし", "Bの近く"],
+        }).to_csv(self.input, index=False)
+        self.order = self.dir / "order.json"
+        self.order.write_text(json.dumps(["=F!DL", "B", "C"]), encoding="utf-8")
+        self.result = self.create(self.order)
+
+    def create(self, order):
+        out = self.dir / "result.json"
+        r = run(CREATE, "--input", self.input, "--start-time", "10:00", "--n-blocks", "2",
+                "--duration-overrides", DURATIONS, "--fixed-order-file", order, "--output", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return out
+
+    def export(self, *args):
+        out = self.dir / "out.xlsx"
+        r = run(EXPORT, "--input", self.result, "--output", out, *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return load_workbook(out)
+
+    def test_fixed_format(self):
+        wb = self.export("--notes", json.dumps({"C": ["曲未確定"]}))
+        self.assertEqual(wb.sheetnames, ["セットリスト", "掛け持ちチェック"])
+        ws = wb["セットリスト"]
+        headers = ["受付番号", "出演順", "ブロック内番号", "出演開始時間", "チーム名", "曲名",
+                   "アーティスト名", "出演時間", "入りはけ時間", "掛け持ちチーム1", "備考"]
+        self.assertEqual([c.value for c in ws[1]], headers)
+        self.assertEqual([c.value for c in ws[2]],
+                         ["01", 1, "1-1", "10:00:00", "=F!DL", "s1", "ar1", "1:30", "0:30", "B",
+                          "掛け持ち間隔不足: Bと0:00:30（基準40分）"])
+        self.assertEqual([c.value for c in ws[4]], headers)  # 2ブロック目の見出し
+        self.assertEqual(ws["C5"].value, "2-1")
+        self.assertEqual(ws["K5"].value, "希望時間帯「Bの近く」は自動判定できていないため要確認 / 曲未確定")
+        self.assertEqual(ws["A2"].fill.fgColor.rgb, "00FFF2CC")
+        self.assertEqual(ws["A5"].fill.fill_type, None)
+        self.assertEqual(ws.column_dimensions["K"].width, 55)
+        self.assertEqual([c.value for c in wb["掛け持ちチェック"][2]],
+                         ["=F!DL", "B", "0:00:30", "40分以上", "要確認"])
+        self.assertFalse([c for w in wb for row in w.iter_rows() for c in row if c.data_type == "f"])
+
+    def test_resolved_clears_only_pending_pref(self):
+        ws = self.export("--resolved", json.dumps(["C"]))["セットリスト"]
+        self.assertIsNone(ws["K5"].value)
+        r = run(EXPORT, "--input", self.result, "--output", self.dir / "x.xlsx",
+                "--resolved", json.dumps(["=F!DL"]))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("制約違反", r.stderr)
+
+    def test_detail_sheets(self):
+        self.assertIn("希望時間帯チェック", self.export("--detail-sheets").sheetnames)
+
+    def test_reordered_excel_round_trip(self):
+        wb = self.export()
+        ws = wb["セットリスト"]
+        for row, name in ((2, "C"), (3, "B"), (5, "=F!DL")):
+            ws.cell(row, 5).value = name
+            ws.cell(row, 5).data_type = "s"
+        edited = self.dir / "edited.xlsx"
+        wb.save(edited)
+        self.result = self.create(edited)
+        ws = self.export()["セットリスト"]
+        self.assertEqual([ws.cell(r, 5).value for r in (2, 3, 5)], ["C", "B", "=F!DL"])
+        self.assertEqual(ws["D3"].value, "10:02:00")
+
+    def test_bad_inputs_fail(self):
+        for args, message in (
+                (["--input", self.input], "結果データ"),
+                (["--input", self.order], "結果データ"),
+                (["--input", self.result, "--notes", json.dumps({"Z": ["x"]})], "--notes")):
+            r = run(EXPORT, "--output", self.dir / "x.xlsx", *args)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(message, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,9 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import requests
 import pandas as pd
-from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
+from openpyxl import load_workbook
 
 # ── Spotify API ──────────────────────────────────────────────────────────────
 
@@ -814,35 +812,36 @@ def check_similarity_violations(ordered, pairs):
     return out
 
 def build_remarks(ordered, violations, shared_notes, song_violations, artist_violations,
-                  pref_checks=(), manual_notes=None):
+                  pref_checks=(), missing_durations=(), unresolved_prefs=None):
     """備考に載せるメッセージを組み立てる。載せるのは「守れなかった制約」と
     「人が確認すべき事項」だけで、守れた制約は書かない（空欄＝確認不要）。
     severity: 'warn' = ルール違反（要対応・黄色）, 'note' = 希望未達・要確認事項"""
     remarks = {name: [] for name in ordered}
 
-    def add(name, text, severity):
-        remarks[name].append((text, severity))
+    def add(name, text, severity, kind):
+        remarks[name].append({"text": text, "severity": severity, "kind": kind})
 
-    def add_pair(v, fmt, value, severity):
+    def add_pair(v, fmt, value, severity, kind):
         a, b = v["team_a"], v["team_b"]
-        add(a, fmt.format(b, value), severity)
-        add(b, fmt.format(a, value), severity)
+        add(a, fmt.format(b, value), severity, kind)
+        add(b, fmt.format(a, value), severity, kind)
 
     for v in violations:
-        add_pair(v, "掛け持ち間隔不足: {}と{}（基準40分）", v["gap_str"], "warn")
+        add_pair(v, "掛け持ち間隔不足: {}と{}（基準40分）", v["gap_str"], "warn", "shared_gap")
     for v in shared_notes:
-        add_pair(v, "掛け持ち間隔が基本目標未達: {}と{}", v["gap_str"], "note")
+        add_pair(v, "掛け持ち間隔が基本目標未達: {}と{}", v["gap_str"], "note", "shared_gap")
     for v in song_violations:
-        add_pair(v, "曲の連続: {}との間が{}組（最低2組空け）", v["gap"], "warn")
+        add_pair(v, "曲の連続: {}との間が{}組（最低2組空け）", v["gap"], "warn", "similarity")
     for v in artist_violations:
-        add_pair(v, "アーティストの連続: {}との間が{}組（最低2組空け）", v["gap"], "warn")
-    for name, texts in (manual_notes or {}).items():
-        for text in texts:
-            add(name, text, "note")
+        add_pair(v, "アーティストの連続: {}との間が{}組（最低2組空け）", v["gap"], "warn", "similarity")
+    for name in missing_durations:
+        add(name, "再生時間が不明のため0:00で計算。確定後に全体の時刻の再計算が必要", "note", "missing_duration")
+    for name, raw in (unresolved_prefs or {}).items():
+        add(name, "希望時間帯「{}」は自動判定できていないため要確認".format(raw), "note", "unresolved_pref")
     for row in pref_checks:
         if not row["ok"]:
             add(row["name"], "希望時間帯「{}」を満たせていません（実際 {}）".format(
-                row["raw"] or row["label"], row["actual"]), "note")
+                row["raw"] or row["label"], row["actual"]), "note", "unmet_pref")
     return remarks
 
 def build_pref_checks(ordered, prefs, raw_pref_text, schedule, n_blocks):
@@ -889,10 +888,12 @@ def build_pref_checks(ordered, prefs, raw_pref_text, schedule, n_blocks):
     return rows
 
 def read_fixed_order(path):
-    """出演順をJSON配列、または本スクリプトが出力した(手で行を入れ替えた)Excelから読む。"""
+    """出演順を読む。JSON配列、本スクリプトの結果データ、または export-setlist-excel が
+    出力した(手で行を入れ替えた)Excelを受け付ける。"""
     if Path(path).suffix.lower() != ".xlsx":
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        return [t["name"] for t in data["teams"]] if isinstance(data, dict) else data
     rows = list(load_workbook(path)["セットリスト"].iter_rows(values_only=True))
     col = rows[0].index("チーム名")
     # ブロックの見出し行（1行目と同じ内容）と空行は飛ばす
@@ -905,192 +906,48 @@ def check_known_teams(option, data, team_names):
         sys.exit("[ERROR] {} に、入力ファイルに存在しないチーム名があります: {}".format(
             option, ", ".join(unknown)))
 
-# ── Excel Output ─────────────────────────────────────────────────────────────
-
-HDR_FILL    = PatternFill("solid", start_color="1F3864")
-HDR_FONT    = Font(color="FFFFFF", bold=True, name="Arial")
-BLKHDR_FILL = PatternFill("solid", start_color="2E5FA3")
-WARN_FILL   = PatternFill("solid", start_color="FFF2CC")
-ALT_FILL    = PatternFill("solid", start_color="F3F3F3")
-THIN        = Side(style="thin", color="CCCCCC")
-
-BASE_HEADERS    = ["受付番号","出演順","ブロック内番号","出演開始時間","チーム名","曲名","アーティスト名","出演時間","入りはけ時間"]
-BASE_COL_WIDTHS = [10, 9, 13, 16, 18, 22, 18, 11, 13]
-TEAM_COL        = BASE_HEADERS.index("チーム名") + 1
-REMARK_WIDTH    = 55
-REMARK_SEP      = " / "
-
-def bdr():
-    return Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
-
-def neutralize_formula_cells(ws, row_idx, num_cols):
-    """アーティスト名等が =LOVE のように =+-@ で始まると、Excel/openpyxlが
-    数式と誤解釈して値が消えることがある。該当セルは明示的に文字列型にする。"""
-    for col in range(1, num_cols + 1):
-        cell = ws.cell(row_idx, col)
-        v = cell.value
-        if isinstance(v, str) and v[:1] in ("=", "+", "-", "@"):
-            cell.data_type = "s"
+# ── 結果データ出力 ───────────────────────────────────────────────────────────
+#
+# Excelへの書き出しは export-setlist-excel スキルが担当する。ここで出力するJSONが
+# 両スキルの受け渡し形式なので、項目を変える場合は RESULT_VERSION を上げて両方直すこと。
+RESULT_VERSION = 1
 
 def fmt_time(dt): return dt.strftime("%H:%M:%S")
 
-def fmt_dur(sec):
-    m, s = divmod(int(sec), 60)
-    return "{}:{:02d}".format(m, s)
+def as_text(val):
+    return None if val is None or pd.isna(val) or val == "" else str(val)
 
-def fmt_entry_id(val):
-    if val is None or pd.isna(val) or val == "": return None
-    if isinstance(val, float) and val.is_integer(): val = int(val)
-    return str(val)
-
-def apply_hdr(ws, row_idx, fill, font, headers):
-    for col, h in enumerate(headers, 1):
-        c = ws.cell(row_idx, col)
-        c.value = h; c.fill = fill; c.font = font
-        c.alignment = Alignment(horizontal="center", vertical="center")
-        c.border = bdr()
-
-def write_setlist(ws, schedule, df, durations, remarks):
-    team_lookup = df.set_index("name").to_dict("index")
-    # 'warn'（要対応の違反）があるチームだけ黄色で強調する
-    warn_teams = {name for name, msgs in remarks.items() if any(sev == "warn" for _, sev in msgs)}
-
-    # 掛け持ちチームの最大数を算出してヘッダーを動的に構築
-    max_shared = max((len(info.get("shared_teams", [])) for info in team_lookup.values()), default=0)
-    if max_shared == 0:
-        shared_headers = ["掛け持ちチーム"]
-        shared_widths  = [18]
-    else:
-        shared_headers = ["掛け持ちチーム{}".format(i+1) for i in range(max_shared)]
-        shared_widths  = [18] * max_shared
-    headers    = BASE_HEADERS + shared_headers + ["備考"]
-    col_widths = BASE_COL_WIDTHS + shared_widths + [REMARK_WIDTH]
-
-    # Row 1: メインヘッダー
-    apply_hdr(ws, 1, HDR_FILL, HDR_FONT, headers)
-
-    team_num = 0
-    current_block = None
-    block_team_num = {}
-
-    for entry in schedule:
-        if entry["type"] == "break":
-            continue  # 休憩行は出力しない
-
-        block_idx = entry["block"]
-        if block_idx != current_block:
-            current_block = block_idx
-            block_team_num[block_idx] = 0
-            # Block 2 以降の先頭にブロックヘッダー行を挿入
-            if block_idx >= 2:
-                apply_hdr(ws, ws.max_row + 1, BLKHDR_FILL,
-                          Font(color="FFFFFF", bold=True, name="Arial"), headers)
-
-        team_num += 1
-        block_team_num[block_idx] += 1
-        name = entry["name"]
-        info = team_lookup.get(name, {})
-        block_label = "{}-{}".format(block_idx, block_team_num[block_idx])
-
-        shared_list = info.get("shared_teams", [])
-        # 列数に合わせてパディング（掛け持ちなしなら空文字）
-        if max_shared == 0:
-            shared_cells = [None]
-        else:
-            shared_cells = shared_list + [None] * (max_shared - len(shared_list))
-
-        remark_text = REMARK_SEP.join(text for text, _ in remarks.get(name, [])) or None
-        row = [fmt_entry_id(info.get("entry_id")), team_num, block_label, fmt_time(entry["start"]),
-               name, info.get("song",""), info.get("artist",""),
-               fmt_dur(entry["duration_sec"]), fmt_dur(TEAM_INTERVAL_SEC)] + shared_cells + [remark_text]
-        ws.append(row)
-        ri = ws.max_row
-        neutralize_formula_cells(ws, ri, len(headers))
-        if name in warn_teams: fill = WARN_FILL
-        else: fill = ALT_FILL if team_num % 2 == 0 else None
-        for col in range(1, len(headers) + 1):
-            c = ws.cell(ri, col)
-            if fill: c.fill = fill
-            c.font = Font(name="Arial", size=10)
-            c.alignment = Alignment(horizontal="left" if col in (TEAM_COL, len(headers)) else "center",
-                                    vertical="center", wrap_text=True if col == len(headers) else None)
-            c.border = bdr()
-
-    for i, w in enumerate(col_widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
-    ws.row_dimensions[1].height = 18
-
-def write_check(ws, ordered, conflicts, schedule):
-    hdrs = ["チームA","チームB","実際の間隔","必要間隔","判定"]
-    ws.append(hdrs)
-    for col in range(1, len(hdrs)+1):
-        c = ws.cell(1, col)
-        c.fill = HDR_FILL; c.font = HDR_FONT
-        c.alignment = Alignment(horizontal="center"); c.border = bdr()
+def build_result(schedule, teams, conflicts, song_pairs, artist_pairs, remarks, pref_checks):
+    info = {t["name"]: t for t in teams}
+    entries = [e for e in schedule if e["type"] == "team"]
+    ordered = [e["name"] for e in entries]
     rank = {name: i for i, name in enumerate(ordered)}
-    pairs = sorted(sorted(pair, key=rank.get) for pair in conflicts)
-    for a, b in sorted(pairs, key=lambda p: (rank[p[0]], rank[p[1]])):
-        g = real_gap(schedule, a, b)
-        ok = g >= MIN_SHARED_GAP_SEC
-        ws.append([a, b, str(timedelta(seconds=g)), "40分以上", "OK" if ok else "要確認"])
-        ri = ws.max_row
-        neutralize_formula_cells(ws, ri, len(hdrs))
-        for col in range(1, len(hdrs)+1):
-            c = ws.cell(ri, col)
-            if not ok: c.fill = WARN_FILL
-            c.font = Font(name="Arial", size=10)
-            c.alignment = Alignment(horizontal="center"); c.border = bdr()
-    for i in range(1, len(hdrs)+1):
-        ws.column_dimensions[get_column_letter(i)].width = 16
-
-def write_similarity_check(ws, ordered, song_pairs, artist_pairs):
-    hdrs = ["種別","チームA","チームB","間に挟まる組数","判定"]
-    ws.append(hdrs)
-    for col in range(1, len(hdrs)+1):
-        c = ws.cell(1, col)
-        c.fill = HDR_FILL; c.font = HDR_FONT
-        c.alignment = Alignment(horizontal="center"); c.border = bdr()
-    for label, pairs in (("曲", song_pairs), ("アーティスト", artist_pairs)):
-        for pair in pairs:
-            a, b = list(pair)
-            if a in ordered and b in ordered:
-                gap = position_gap(ordered, a, b)
-                ok = gap >= MIN_SIMILARITY_GAP
-                row = [label, a, b, gap, "OK" if ok else "要確認"]
-                ws.append(row)
-                ri = ws.max_row
-                neutralize_formula_cells(ws, ri, len(hdrs))
-                for col in range(1, len(hdrs)+1):
-                    c = ws.cell(ri, col)
-                    if not ok: c.fill = WARN_FILL
-                    c.font = Font(name="Arial", size=10)
-                    c.alignment = Alignment(horizontal="center"); c.border = bdr()
-    for i in range(1, len(hdrs)+1):
-        ws.column_dimensions[get_column_letter(i)].width = 18
-
-def write_pref_check(ws, rows):
-    hdrs = ["チーム名", "希望時間帯（原文）", "解釈した制約", "実際の結果", "判定"]
-    ws.append(hdrs)
-    for col in range(1, len(hdrs) + 1):
-        c = ws.cell(1, col)
-        c.fill = HDR_FILL; c.font = HDR_FONT
-        c.alignment = Alignment(horizontal="center"); c.border = bdr()
-    for row in rows:
-        ok = row["ok"]
-        judge = "OK" if ok else "要確認"
-        values = [row["name"], row["raw"], row["label"], row["actual"], judge]
-        ws.append(values)
-        ri = ws.max_row
-        neutralize_formula_cells(ws, ri, len(hdrs))
-        for col in range(1, len(hdrs) + 1):
-            c = ws.cell(ri, col)
-            if not ok: c.fill = WARN_FILL
-            c.font = Font(name="Arial", size=10)
-            c.alignment = Alignment(horizontal="left" if col in (1, 2, 3, 4) else "center", vertical="center")
-            c.border = bdr()
-    widths = [18, 30, 20, 36, 10]
-    for i, w in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
+    def in_order(pairs):
+        return sorted((sorted(p, key=rank.get) for p in pairs), key=lambda p: (rank[p[0]], rank[p[1]]))
+    out, block_count = [], {}
+    for i, e in enumerate(entries, 1):
+        t = info[e["name"]]
+        block_count[e["block"]] = block_count.get(e["block"], 0) + 1
+        out.append({
+            "entry_id": as_text(t.get("entry_id")), "order": i,
+            "block": e["block"], "block_order": block_count[e["block"]],
+            "start": fmt_time(e["start"]), "name": e["name"],
+            "song": as_text(t["song"]), "artist": as_text(t["artist"]),
+            "duration_sec": int(e["duration_sec"]), "interval_sec": TEAM_INTERVAL_SEC,
+            "shared_teams": t["shared_teams"], "remarks": remarks[e["name"]]})
+    shared_checks = []
+    for a, b in in_order(conflicts):
+        gap = real_gap(schedule, a, b)
+        shared_checks.append({"team_a": a, "team_b": b, "gap_sec": gap,
+                              "required_sec": MIN_SHARED_GAP_SEC, "ok": gap >= MIN_SHARED_GAP_SEC})
+    similarity_checks = []
+    for kind, pairs in (("曲", song_pairs), ("アーティスト", artist_pairs)):
+        for a, b in in_order(pairs):
+            gap = position_gap(ordered, a, b)
+            similarity_checks.append({"kind": kind, "team_a": a, "team_b": b, "gap": gap,
+                                      "ok": gap >= MIN_SIMILARITY_GAP})
+    return {"version": RESULT_VERSION, "teams": out, "shared_checks": shared_checks,
+            "similarity_checks": similarity_checks, "pref_checks": pref_checks}
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
@@ -1098,7 +955,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--input", required=True)
     p.add_argument("--start-time", required=True)
-    p.add_argument("--output", required=True)
+    p.add_argument("--output", required=True, help="結果データ(.json)の出力先")
     p.add_argument("--n-blocks", type=int, default=0)
     p.add_argument("--col-id",     default="受付番号")
     p.add_argument("--col-team",   default="チーム名")
@@ -1132,24 +989,24 @@ def main():
     p.add_argument("--shared-ideal-off", action="store_true",
                    help="掛け持ち間隔ペアごとに付く40分到達の上乗せ目的関数項を無効化し、"
                         "最も厳しいペアの底上げ（全体の最低ラインの引き上げ）のみを目的にする。")
-    p.add_argument("--notes", default="",
-                   help='人が確認すべき注意事項を備考に追記する。例: \'{"TEAM_A":["曲が変更になる可能性あり"]}\'')
-    p.add_argument("--detail-sheets", action="store_true",
-                   help="曲・アーティスト重複チェックと希望時間帯チェックのシートも出力する（検証用）。")
     p.add_argument("--fixed-order-file", default="",
-                   help="事前に決定済みの出演順(チーム名のJSON配列、または本スクリプトが出力したExcel)のパス。"
-                        "指定時は最適化をスキップし、そのままレポート生成のみ行う"
-                        "（手動・局所探索で作った解をExcel化する用途）。")
+                   help="事前に決定済みの出演順(チーム名のJSON配列、本スクリプトの結果データ、または"
+                        "export-setlist-excel が出力したExcel)のパス。"
+                        "指定時は最適化をスキップし、時刻計算と制約チェックのみ行う"
+                        "（手動で決めた順番や、Excel上で入れ替えた順番の再計算用）。")
     args = p.parse_args()
+    if Path(args.output).suffix.lower() != ".json":
+        sys.exit("[ERROR] --output には .json を指定してください。Excelへの書き出しは、"
+                 "このJSONを export-setlist-excel スキルに渡して行います。")
     if args.seed is not None:
         random.seed(args.seed)
 
     path = Path(args.input)
     # 数値と推測されると受付番号「01」が「1」になったり、数字だけのチーム名が
     # 掛け持ち欄の文字列と一致しなくなったりするため、これらの列は文字列で読む
-    as_text = {c: str for c in (args.col_id, args.col_team, args.col_song, args.col_artist, args.col_shared)}
+    text_cols = {c: str for c in (args.col_id, args.col_team, args.col_song, args.col_artist, args.col_shared)}
     reader = pd.read_excel if path.suffix in (".xlsx",".xls") else pd.read_csv
-    df = reader(path, dtype=as_text)
+    df = reader(path, dtype=text_cols)
     df = strip_trailing_notes(df)
     col_map = {args.col_id:"entry_id", args.col_team:"name", args.col_song:"song", args.col_artist:"artist",
                args.col_shared:"shared_teams_raw", args.col_pref:"preferred_time"}
@@ -1248,19 +1105,9 @@ def main():
     song_pairs = build_similarity_conflicts(teams, "song")
     artist_pairs = build_similarity_conflicts(teams, "artist")
     pref_overrides = json.loads(args.pref_overrides) if args.pref_overrides else {}
-    manual_notes = {k: [v] if isinstance(v, str) else list(v)
-                    for k, v in (json.loads(args.notes) if args.notes else {}).items()}
     check_known_teams("--pref-overrides", pref_overrides, names)
-    check_known_teams("--notes", manual_notes, names)
-    for t in missing:
-        manual_notes.setdefault(t["name"], []).append(
-            "再生時間が不明のため0:00で計算。確定後に全体の時刻の再計算が必要")
-    unresolved = [t for t in teams
-                  if is_unresolved_pref(pref_overrides.get(t["name"]), t.get("preferred_time"))]
-    for t in unresolved:
-        manual_notes.setdefault(t["name"], []).append(
-            "希望時間帯「{}」は自動判定できていないため要確認".format(
-                "" if pd.isna(t.get("preferred_time")) else str(t["preferred_time"]).strip()))
+    unresolved = {t["name"]: as_text(t.get("preferred_time")) or "" for t in teams
+                  if is_unresolved_pref(pref_overrides.get(t["name"]), t.get("preferred_time"))}
     n_blocks = args.n_blocks if args.n_blocks > 0 else (5 if len(teams) > 15 else 4)
     start_dt = datetime.strptime(args.start_time, "%H:%M")
 
@@ -1296,18 +1143,11 @@ def main():
     raw_pref_text = {t["name"]: t.get("preferred_time") for t in teams}
     pref_checks = build_pref_checks(ordered, prefs, raw_pref_text, schedule, n_blocks)
     remarks = build_remarks(ordered, violations, shared_notes, song_violations, artist_violations,
-                            pref_checks, manual_notes)
+                            pref_checks, [t["name"] for t in missing], unresolved)
 
-    wb = Workbook()
-    ws1 = wb.active; ws1.title = "セットリスト"
-    write_setlist(ws1, schedule, df, durations, remarks)
-    write_check(wb.create_sheet("掛け持ちチェック"), ordered, conflicts, schedule)
-    if args.detail_sheets and (song_pairs or artist_pairs):
-        write_similarity_check(wb.create_sheet("曲・アーティスト重複チェック"), ordered, song_pairs, artist_pairs)
-    if args.detail_sheets and pref_checks:
-        write_pref_check(wb.create_sheet("希望時間帯チェック"), pref_checks)
+    result = build_result(schedule, teams, conflicts, song_pairs, artist_pairs, remarks, pref_checks)
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    wb.save(args.output)
+    Path(args.output).write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
 
     team_entries = [e for e in schedule if e["type"]=="team"]
     print("SETLIST COMPLETE: {}".format(args.output))
@@ -1326,17 +1166,17 @@ def main():
     if any(remarks.values()):
         print("[備考一覧]")
         for name in ordered:
-            for text, sev in remarks[name]:
-                print("  [{}] {}: {}".format(sev, name, text))
+            for r in remarks[name]:
+                print("  [{}] {}: {}".format(r["severity"], name, r["text"]))
     if unresolved:
         print("[希望時間帯を自動判定できていないチーム] {}".format(
-            ", ".join(t["name"] for t in unresolved)))
+            ", ".join(unresolved)))
 
     # --seed を変えて複数回実行し比較するための定量サマリー。
     # warn: 要対応の違反件数(少ないほど良い) / note: 許容範囲の参考件数(少ないほど良い)
     # min_shared_gap_sec: 掛け持ちペアの中で最も短い間隔(秒、大きいほど良い＝偏りが少ない)
-    warn_count = sum(1 for msgs in remarks.values() if any(sev == "warn" for _, sev in msgs))
-    note_count = sum(1 for msgs in remarks.values() if msgs and not any(sev == "warn" for _, sev in msgs))
+    warn_count = sum(1 for msgs in remarks.values() if any(r["severity"] == "warn" for r in msgs))
+    note_count = sum(1 for msgs in remarks.values() if msgs and not any(r["severity"] == "warn" for r in msgs))
     if conflicts:
         min_shared_gap = min(real_gap(schedule, *list(pair)) for pair in conflicts)
     else:

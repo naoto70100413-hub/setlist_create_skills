@@ -4,15 +4,23 @@ Claude Code 用の自作スキル集。
 
 ## スキル一覧
 
+`format-setlist-input`（申込 CSV の整形）→ `create-setlist`（出演順の決定）→ `export-setlist-excel`（Excel 書き出し）の順に使う。
+
 ### create-setlist
 
 ダンスイベントのセットリスト・スケジュール表を自動作成する。
 
 - 掛け持ちメンバーの制約・ブロック割り・休憩時間を考慮して出演順を最適化
 - Spotify API で再生時間を自動取得
-- 時刻入りのスケジュール表を固定フォーマットの Excel（セットリスト・掛け持ちチェックの2シート）で出力
+- 時刻と制約チェックの結果をデータ（JSON）で出力（Excelは作らない）
+- Excel 上で行を入れ替えたファイルを読み込み、時刻と制約を再計算できる
+
+### export-setlist-excel
+
+create-setlist の結果データを、固定フォーマットの Excel に書き出す。
+
+- 「セットリスト」「掛け持ちチェック」の 2 シート構成
 - 備考には守れなかった制約と人が確認すべき事項だけを記載（空欄＝確認不要）
-- 出力した Excel の行を入れ替えて読み込ませると、時刻と備考を再計算
 
 ### format-setlist-input
 
@@ -26,7 +34,7 @@ Claude Code 用の自作スキル集。
 
 ```bash
 mkdir -p ~/.claude/skills
-cp -r create-setlist format-setlist-input ~/.claude/skills/
+cp -r format-setlist-input create-setlist export-setlist-excel ~/.claude/skills/
 ```
 
 ## テスト
