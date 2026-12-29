@@ -227,6 +227,65 @@ class ViolationCheckTest(unittest.TestCase):
         self.assertEqual(gs.check_shared_notes(ordered, durations, conflicts), [])
 
 
+class RemarkTest(unittest.TestCase):
+    """備考には守れなかった制約と要確認事項だけを載せる。"""
+
+    def _checks(self, prefs, durations=None):
+        ordered = ["A", "B", "C", "D"]
+        durations = durations or dict.fromkeys(ordered, 180)
+        schedule = gs.calc_schedule(gs.assign_blocks(ordered, 2), durations, "14:30")
+        return ordered, gs.build_pref_checks(ordered, prefs, {n: "原文" for n in prefs}, schedule, 2)
+
+    def test_satisfied_pref_is_not_written(self):
+        ordered, checks = self._checks({
+            "A": {"type": "first"}, "B": {"type": "between", "from": "14:30", "to": "15:00"},
+            "D": {"type": "show_last"}})
+        self.assertTrue(all(c["ok"] for c in checks))
+        self.assertFalse(any(gs.build_remarks(ordered, [], [], [], [], checks).values()))
+
+    def test_unmet_between_reports_both_directions(self):
+        ordered, checks = self._checks({
+            "A": {"type": "between", "from": "15:00", "to": "16:00"},
+            "D": {"type": "between", "from": "14:00", "to": "14:30"}})
+        remarks = gs.build_remarks(ordered, [], [], [], [], checks)
+        self.assertEqual(remarks["A"][0]["text"],
+                         "希望時間帯「原文」を満たせていません（実際 14:30-14:33、希望より約30分早い）")
+        self.assertIn("遅い", remarks["D"][0]["text"])
+
+    def test_unresolved_pref_detection(self):
+        for raw in (None, float("nan"), "", "なし", "特になし", "特に希望はありません。", "いつでもOKです"):
+            self.assertFalse(gs.is_unresolved_pref(None, raw), raw)
+        self.assertTrue(gs.is_unresolved_pref(None, "REWINDより先がいい"))
+        self.assertTrue(gs.is_unresolved_pref({"type": "before", "time": "15時"}, "15時まで"))
+        self.assertFalse(gs.is_unresolved_pref({"type": "none"}, "REWINDより先がいい"))
+        self.assertFalse(gs.is_unresolved_pref(None, "前半希望"))
+
+    @unittest.skipUnless(gs.HAS_ORTOOLS, "ortools が必要")
+    def test_cpsat_respects_between(self):
+        teams = [{"name": x, "preferred_time": None} for x in "ABCDEF"]
+        order = gs._cpsat_solve(
+            teams, dict.fromkeys("ABCDEF", 270), set(), 1, 0, set(), set(),
+            {"A": {"type": "between", "from": "14:39", "to": "14:41"}},
+            datetime(1900, 1, 1, 14, 30), time_limit_sec=5, hard_pref=True)
+        self.assertEqual(order[2], "A")  # 5分間隔なので 14:40 開始の3番目のみ可
+
+
+@unittest.skipUnless(gs.HAS_ORTOOLS, "ortools が必要")
+class CpsatSharedGapTest(unittest.TestCase):
+    def test_hard_gap_is_measured_from_end_to_start(self):
+        # A,Bの間に4組: 開始同士の差は2450秒(40分超)だが、実際の空きは1990秒しかない
+        names = list("ABCDEF")
+        durations = dict.fromkeys(names, 460)
+        teams = [{"name": x, "preferred_time": None} for x in names]
+        pair = {frozenset("AB")}
+        common = (teams, durations, pair, 1, 0, set(), set(), {}, datetime(1900, 1, 1, 10, 0), 5, 4)
+        order, _ = gs._cpsat_build_and_solve(*common, True, False, False, False)
+        self.assertIsNone(order)
+        durations = dict.fromkeys(names, 600)  # 両端に置けば 4*600+5*30=2550秒空く
+        order, _ = gs._cpsat_build_and_solve(teams, durations, *common[2:], True, False, False, False)
+        self.assertEqual({order[0], order[-1]}, {"A", "B"})
+
+
 class CliIntegrationTest(unittest.TestCase):
     """実際にスクリプトをサブプロセスで実行し、CLI全体の挙動を検証する。"""
 
@@ -247,7 +306,7 @@ class CliIntegrationTest(unittest.TestCase):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def _run(self, extra_args):
-        output_path = self.tmp_dir / "output.xlsx"
+        output_path = self.tmp_dir / "output.json"
         cmd = [sys.executable, "-I", str(SCRIPT_PATH),
                "--input", str(self.input_path), "--start-time", "10:00",
                "--output", str(output_path)] + extra_args
@@ -271,6 +330,35 @@ class CliIntegrationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(output_path.exists())
         self.assertIn("SETLIST COMPLETE", result.stdout)
+
+    def _write_input(self, **extra):
+        import pandas as pd
+        data = {"受付番号": ["01", "02", "03"], "チーム名": ["A", "B", "C"],
+                "曲名": ["s1", "s2", "s3"], "アーティスト名": ["ar1", "ar2", "ar3"]}
+        data.update(extra)
+        pd.DataFrame(data).to_excel(self.input_path, index=False)
+
+    def test_result_data(self):
+        self._write_input(掛け持ちチーム=["B", "", ""], 希望時間帯=["前半", "特になし", "Aの近く"])
+        order = self.tmp_dir / "order.json"
+        order.write_text(json.dumps(["A", "B", "C"]), encoding="utf-8")
+        result, out = self._run(["--duration-overrides", json.dumps({"A": 90, "B": 90, "C": 90}),
+                                 "--n-blocks", "1", "--fixed-order-file", str(order)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        a, b, c = data["teams"]
+        self.assertEqual((a["entry_id"], a["start"], a["shared_teams"]), ("01", "10:00:00", ["B"]))
+        self.assertEqual(a["remarks"], [{"text": "掛け持ち間隔不足: Bと0:00:30（基準40分）",
+                                         "severity": "warn", "kind": "shared_gap"}])
+        self.assertEqual([r["kind"] for r in c["remarks"]], ["unresolved_pref"])
+        self.assertEqual(data["shared_checks"][0]["ok"], False)
+
+    def test_xlsx_output_is_rejected(self):
+        cmd = [sys.executable, "-I", str(SCRIPT_PATH), "--input", str(self.input_path),
+               "--start-time", "10:00", "--output", str(self.tmp_dir / "x.xlsx")]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("export-setlist-excel", result.stderr)
 
     def test_duplicate_team_name_fails(self):
         import pandas as pd
