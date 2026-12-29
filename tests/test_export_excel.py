@@ -52,13 +52,13 @@ class ExportTest(unittest.TestCase):
 
     def test_fixed_format(self):
         wb = self.export("--notes", json.dumps({"C": ["曲未確定"]}))
-        self.assertEqual(wb.sheetnames, ["セットリスト", "掛け持ちチェック"])
+        self.assertEqual(wb.sheetnames, ["セットリスト", "掛け持ちチェック", "設定"])
         ws = wb["セットリスト"]
         headers = ["受付番号", "出演順", "ブロック内番号", "出演開始時間", "チーム名", "曲名",
                    "アーティスト名", "出演時間", "入りはけ時間", "掛け持ちチーム1", "備考"]
         self.assertEqual([c.value for c in ws[1]], headers)
         self.assertEqual([c.value for c in ws[2]],
-                         ["01", 1, "1-1", "10:00:00", "=F!DL", "s1", "ar1", "1:30", "0:30", "B",
+                         ["01", 1, "1-1", ws["D5"].value, "=F!DL", "s1", "ar1", "1:30", "0:30", "B",
                           "掛け持ち間隔不足: Bと0:00:30（基準40分）"])
         self.assertEqual([c.value for c in ws[4]], headers)  # 2ブロック目の見出し
         self.assertEqual(ws["C5"].value, "2-1")
@@ -68,7 +68,17 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(ws.column_dimensions["K"].width, 55)
         self.assertEqual([c.value for c in wb["掛け持ちチェック"][2]],
                          ["=F!DL", "B", "0:00:30", "40分以上", "要確認"])
-        self.assertFalse([c for w in wb for row in w.iter_rows() for c in row if c.data_type == "f"])
+        # 数式は開始時間だけ（=F!DL のようなチーム名は文字列のまま）
+        self.assertEqual({c.coordinate for w in wb for row in w.iter_rows() for c in row
+                          if c.data_type == "f"}, {"D2", "D3", "D5"})
+        self.assertEqual(len({ws[c].value for c in ("D2", "D3", "D5")}), 1)
+
+    def test_cached_start_times_and_settings(self):
+        self.export()
+        wb = load_workbook(self.dir / "out.xlsx", data_only=True)
+        starts = [wb["セットリスト"][c].value.strftime("%H:%M:%S") for c in ("D2", "D3", "D5")]
+        self.assertEqual(starts, ["10:00:00", "10:02:00", "10:15:00"])
+        self.assertEqual([c.value for c in wb["設定"]["B"]][1:], [10, 5])
 
     def test_resolved_clears_only_pending_pref(self):
         ws = self.export("--resolved", json.dumps(["C"]))["セットリスト"]
@@ -90,9 +100,10 @@ class ExportTest(unittest.TestCase):
         edited = self.dir / "edited.xlsx"
         wb.save(edited)
         self.result = self.create(edited)
-        ws = self.export()["セットリスト"]
+        self.export()
+        ws = load_workbook(self.dir / "out.xlsx", data_only=True)["セットリスト"]
         self.assertEqual([ws.cell(r, 5).value for r in (2, 3, 5)], ["C", "B", "=F!DL"])
-        self.assertEqual(ws["D3"].value, "10:02:00")
+        self.assertEqual(ws["D3"].value.strftime("%H:%M:%S"), "10:02:00")
 
     def test_bad_inputs_fail(self):
         for args, message in (
