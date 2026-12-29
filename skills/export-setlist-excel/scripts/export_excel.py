@@ -6,7 +6,7 @@
 開始時間だけは、手動で行を入れ替えても追従するよう同じ規則の数式で書き込む。
 判定を両方のスキルに持たせると、基準がずれて食い違う恐れがあるため。
 """
-import argparse, json, os, re, sys, zipfile
+import argparse, json, os, re, sys, unicodedata, zipfile
 from datetime import timedelta
 from pathlib import Path
 from openpyxl import Workbook
@@ -68,6 +68,19 @@ REMARK_SEP      = " / "
 
 def bdr():
     return Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+
+def _display_width(s):
+    """Excelの列幅相当の表示幅。全角文字は半角文字の2倍として概算する。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+def _auto_col_widths(headers, rows, padding=2):
+    """各列の幅を、見出しとその列に入る最長の文字列の表示幅に合わせて算出する。"""
+    widths = []
+    for i, h in enumerate(headers):
+        longest = max([_display_width(h)] +
+                      [_display_width(str(row[i])) for row in rows if row[i] is not None])
+        widths.append(longest + padding)
+    return widths
 
 def neutralize_formula_cells(ws, row_idx, num_cols):
     """アーティスト名等が =LOVE のように =+-@ で始まると、Excel/openpyxlが
@@ -146,10 +159,12 @@ def embed_cached_values(path, cached_by_sheet_index):
             dst.writestr(item, body)
     os.replace(tmp, path)
 
-def _write_team_sheet(ws, teams, headers, col_widths, extra_cells, has_remark_col):
+def _write_team_sheet(ws, teams, headers, col_widths, extra_cells, has_remark_col, start_as_formula=True):
     """チーム行を書き込む共通処理（セットリスト・共有用シートの両方で使う）。
     extra_cells(t) は基本9列に続けて出す追加セル（掛け持ち欄・備考欄等）のリストを返す。
-    開始時間セルの {番地: 計算結果} を返す。"""
+    start_as_formula=False の場合、出演開始時間は数式にせず、計算済みの時刻の文字列
+    （appendで書き込んだ値）をそのまま残す。開始時間セルの {番地: 計算結果}
+    （数式にしなかった場合は空）を返す。"""
     cached = {}
 
     # Row 1: メインヘッダー
@@ -168,9 +183,10 @@ def _write_team_sheet(ws, teams, headers, col_widths, extra_cells, has_remark_co
                   + extra_cells(t))
         ri = ws.max_row
         neutralize_formula_cells(ws, ri, len(headers))
-        start = ws.cell(ri, START_COL, START_FORMULA)
-        start.number_format = "hh:mm:ss"
-        cached[start.coordinate] = day_fraction(t["start"])
+        if start_as_formula:
+            start = ws.cell(ri, START_COL, START_FORMULA)
+            start.number_format = "hh:mm:ss"
+            cached[start.coordinate] = day_fraction(t["start"])
         for col in DURATION_COLS:   # 手入力した 3:12 も文字列のまま保つ
             ws.cell(ri, col).number_format = "@"
         # 制約違反(warn)があるチームだけ黄色で強調し、それ以外は1行おきの薄い灰色
@@ -210,9 +226,18 @@ def write_setlist(ws, teams):
 
 def write_shared(ws, teams):
     """出演者への共有用シートを書き込む。掛け持ちチーム欄・備考欄は運営内部の確認用
-    のため含めない（それ以外はセットリストシートと同じ）。開始時間セルの
-    {番地: 計算結果} を返す。"""
-    return _write_team_sheet(ws, teams, BASE_HEADERS, BASE_COL_WIDTHS, lambda t: [], has_remark_col=False)
+    のため含めない（それ以外はセットリストシートと同じ）。
+    - 出演開始時間は数式ではなく、計算済みの時刻をそのまま文字列として書き込む
+      （行を入れ替えても追従しないが、共有用は出演者に渡した後に編集しない前提のため）
+    - 列幅はセットリストシートの固定幅ではなく、列ごとに見出しとデータの
+      最長の文字列の表示幅に合わせて自動算出する
+    """
+    rows = [[t["entry_id"], t["order"], "{}-{}".format(t["block"], t["block_order"]), t["start"],
+             t["name"], t["song"], t["artist"], fmt_dur(t["duration_sec"]), fmt_dur(t["interval_sec"])]
+            for t in teams]
+    col_widths = _auto_col_widths(BASE_HEADERS, rows)
+    _write_team_sheet(ws, teams, BASE_HEADERS, col_widths, lambda t: [], has_remark_col=False,
+                       start_as_formula=False)
 
 def write_check(ws, checks):
     hdrs = ["チームA","チームB","実際の間隔","必要間隔","判定"]
@@ -306,7 +331,7 @@ def main():
     ws = wb.active; ws.title = "セットリスト"
     cached = write_setlist(ws, teams)
     write_check(wb.create_sheet("掛け持ちチェック"), data["shared_checks"])
-    cached_shared = write_shared(wb.create_sheet("共有用"), teams)
+    write_shared(wb.create_sheet("共有用"), teams)
     if args.detail_sheets and data["similarity_checks"]:
         write_similarity_check(wb.create_sheet("曲・アーティスト重複チェック"), data["similarity_checks"])
     if args.detail_sheets and data["pref_checks"]:
@@ -314,7 +339,7 @@ def main():
     write_settings(wb.create_sheet(SETTINGS_SHEET), data["timing"])
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     wb.save(args.output)
-    embed_cached_values(args.output, {1: cached, 3: cached_shared})
+    embed_cached_values(args.output, {1: cached})
 
     print("EXCEL COMPLETE: {}".format(args.output))
     if any(t["remarks"] for t in teams):
