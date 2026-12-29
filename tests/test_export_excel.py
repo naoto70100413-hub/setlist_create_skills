@@ -52,7 +52,7 @@ class ExportTest(unittest.TestCase):
 
     def test_fixed_format(self):
         wb = self.export("--notes", json.dumps({"C": ["曲未確定"]}))
-        self.assertEqual(wb.sheetnames, ["セットリスト", "掛け持ちチェック", "設定"])
+        self.assertEqual(wb.sheetnames, ["セットリスト", "掛け持ちチェック", "共有用", "設定"])
         ws = wb["セットリスト"]
         headers = ["受付番号", "出演順", "ブロック内番号", "出演開始時間", "チーム名", "曲名",
                    "アーティスト名", "出演時間", "入りはけ時間", "掛け持ちチーム1", "備考"]
@@ -79,6 +79,26 @@ class ExportTest(unittest.TestCase):
         starts = [wb["セットリスト"][c].value.strftime("%H:%M:%S") for c in ("D2", "D3", "D5")]
         self.assertEqual(starts, ["10:00:00", "10:02:00", "10:15:00"])
         self.assertEqual([c.value for c in wb["設定"]["B"]][1:], [10, 5])
+
+    def test_shared_sheet(self):
+        wb = self.export("--notes", json.dumps({"C": ["曲未確定"]}))
+        ws = wb["共有用"]
+        headers = ["受付番号", "出演順", "ブロック内番号", "出演開始時間", "チーム名", "曲名",
+                   "アーティスト名", "出演時間", "入りはけ時間"]
+        self.assertEqual([c.value for c in ws[1]], headers)
+        self.assertEqual([c.value for c in ws[2]],
+                         ["01", 1, "1-1", ws["D5"].value, "=F!DL", "s1", "ar1", "1:30", "0:30"])
+        self.assertEqual([c.value for c in ws[4]], headers)  # 2ブロック目の見出し
+        self.assertEqual(ws["C5"].value, "2-1")
+        # 掛け持ち間隔不足の強調表示は残るが、掛け持ち先の名前・備考は載らない
+        self.assertEqual(ws["A2"].fill.fgColor.rgb, "00FFF2CC")
+        self.assertEqual(ws["A5"].fill.fill_type, None)
+
+    def test_shared_sheet_cached_start_times(self):
+        self.export()
+        wb = load_workbook(self.dir / "out.xlsx", data_only=True)
+        starts = [wb["共有用"][c].value.strftime("%H:%M:%S") for c in ("D2", "D3", "D5")]
+        self.assertEqual(starts, ["10:00:00", "10:02:00", "10:15:00"])
 
     def test_resolved_clears_only_pending_pref(self):
         ws = self.export("--resolved", json.dumps(["C"]))["セットリスト"]

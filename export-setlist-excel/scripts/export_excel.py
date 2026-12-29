@@ -125,17 +125,20 @@ def write_settings(ws, timing):
     for col, w in zip("ABC", (32, 14, 38)):
         ws.column_dimensions[col].width = w
 
-def embed_cached_values(path, values):
+def embed_cached_values(path, cached_by_sheet_index):
     """数式セルに計算結果を書き込む。openpyxl は計算結果を保存しないため、これが無いと
-    スマホやプレビュー等、再計算しないアプリで開始時間が空欄になる。"""
+    スマホやプレビュー等、再計算しないアプリで開始時間が空欄になる。
+    cached_by_sheet_index: {シートの作成順(1始まり): {セル番地: 値}}"""
     tmp = str(path) + ".tmp"
     with zipfile.ZipFile(path) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
         for item in src.infolist():
             body = src.read(item.filename)
-            if item.filename == "xl/worksheets/sheet1.xml":
+            m = re.match(r"xl/worksheets/sheet(\d+)\.xml$", item.filename)
+            values = cached_by_sheet_index.get(int(m.group(1))) if m else None
+            if values:
                 text, n = re.subn(
                     r'(<c r="(D\d+)"[^>]*><f>[^<]*</f>)<v\s*(?:/>|></v>)',
-                    lambda m: "{}<v>{!r}</v>".format(m.group(1), values[m.group(2)]),
+                    lambda mm: "{}<v>{!r}</v>".format(mm.group(1), values[mm.group(2)]),
                     body.decode("utf-8"))
                 if n != len(values):
                     raise RuntimeError("開始時間の計算結果を埋め込めませんでした（{}/{}件）".format(n, len(values)))
@@ -143,16 +146,11 @@ def embed_cached_values(path, values):
             dst.writestr(item, body)
     os.replace(tmp, path)
 
-def write_setlist(ws, teams):
-    """セットリストを書き込み、開始時間セルの {番地: 計算結果} を返す。"""
+def _write_team_sheet(ws, teams, headers, col_widths, extra_cells, has_remark_col):
+    """チーム行を書き込む共通処理（セットリスト・共有用シートの両方で使う）。
+    extra_cells(t) は基本9列に続けて出す追加セル（掛け持ち欄・備考欄等）のリストを返す。
+    開始時間セルの {番地: 計算結果} を返す。"""
     cached = {}
-    max_shared = max((len(t["shared_teams"]) for t in teams), default=0)
-    if max_shared == 0:
-        shared_headers = ["掛け持ちチーム"]
-    else:
-        shared_headers = ["掛け持ちチーム{}".format(i+1) for i in range(max_shared)]
-    headers    = BASE_HEADERS + shared_headers + ["備考"]
-    col_widths = BASE_COL_WIDTHS + [18] * len(shared_headers) + [REMARK_WIDTH]
 
     # Row 1: メインヘッダー
     apply_hdr(ws, 1, HDR_FILL, HDR_FONT, headers)
@@ -164,13 +162,10 @@ def write_setlist(ws, teams):
             current_block = t["block"]
             apply_hdr(ws, ws.max_row + 1, BLKHDR_FILL,
                       Font(color="FFFFFF", bold=True, name="Arial"), headers)
-        # 列数に合わせてパディング
-        shared_cells = t["shared_teams"] + [None] * (len(shared_headers) - len(t["shared_teams"]))
         ws.append([t["entry_id"], t["order"], "{}-{}".format(t["block"], t["block_order"]), t["start"],
                    t["name"], t["song"], t["artist"],
                    fmt_dur(t["duration_sec"]), fmt_dur(t["interval_sec"])]
-                  + shared_cells
-                  + [REMARK_SEP.join(r["text"] for r in t["remarks"]) or None])
+                  + extra_cells(t))
         ri = ws.max_row
         neutralize_formula_cells(ws, ri, len(headers))
         start = ws.cell(ri, START_COL, START_FORMULA)
@@ -181,18 +176,43 @@ def write_setlist(ws, teams):
         # 制約違反(warn)があるチームだけ黄色で強調し、それ以外は1行おきの薄い灰色
         if any(r["severity"] == "warn" for r in t["remarks"]): fill = WARN_FILL
         else: fill = ALT_FILL if t["order"] % 2 == 0 else None
+        left_cols = {TEAM_COL, len(headers)} if has_remark_col else {TEAM_COL}
         for col in range(1, len(headers) + 1):
             c = ws.cell(ri, col)
             if fill: c.fill = fill
             c.font = Font(name="Arial", size=10)
-            c.alignment = Alignment(horizontal="left" if col in (TEAM_COL, len(headers)) else "center",
-                                    vertical="center", wrap_text=True if col == len(headers) else None)
+            c.alignment = Alignment(horizontal="left" if col in left_cols else "center",
+                                    vertical="center",
+                                    wrap_text=True if (has_remark_col and col == len(headers)) else None)
             c.border = bdr()
 
     for i, w in enumerate(col_widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.row_dimensions[1].height = 18
     return cached
+
+def write_setlist(ws, teams):
+    """セットリストを書き込み、開始時間セルの {番地: 計算結果} を返す。"""
+    max_shared = max((len(t["shared_teams"]) for t in teams), default=0)
+    if max_shared == 0:
+        shared_headers = ["掛け持ちチーム"]
+    else:
+        shared_headers = ["掛け持ちチーム{}".format(i+1) for i in range(max_shared)]
+    headers    = BASE_HEADERS + shared_headers + ["備考"]
+    col_widths = BASE_COL_WIDTHS + [18] * len(shared_headers) + [REMARK_WIDTH]
+
+    def extra_cells(t):
+        # 列数に合わせてパディング
+        shared_cells = t["shared_teams"] + [None] * (len(shared_headers) - len(t["shared_teams"]))
+        return shared_cells + [REMARK_SEP.join(r["text"] for r in t["remarks"]) or None]
+
+    return _write_team_sheet(ws, teams, headers, col_widths, extra_cells, has_remark_col=True)
+
+def write_shared(ws, teams):
+    """出演者への共有用シートを書き込む。掛け持ちチーム欄・備考欄は運営内部の確認用
+    のため含めない（それ以外はセットリストシートと同じ）。開始時間セルの
+    {番地: 計算結果} を返す。"""
+    return _write_team_sheet(ws, teams, BASE_HEADERS, BASE_COL_WIDTHS, lambda t: [], has_remark_col=False)
 
 def write_check(ws, checks):
     hdrs = ["チームA","チームB","実際の間隔","必要間隔","判定"]
@@ -286,6 +306,7 @@ def main():
     ws = wb.active; ws.title = "セットリスト"
     cached = write_setlist(ws, teams)
     write_check(wb.create_sheet("掛け持ちチェック"), data["shared_checks"])
+    cached_shared = write_shared(wb.create_sheet("共有用"), teams)
     if args.detail_sheets and data["similarity_checks"]:
         write_similarity_check(wb.create_sheet("曲・アーティスト重複チェック"), data["similarity_checks"])
     if args.detail_sheets and data["pref_checks"]:
@@ -293,7 +314,7 @@ def main():
     write_settings(wb.create_sheet(SETTINGS_SHEET), data["timing"])
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     wb.save(args.output)
-    embed_cached_values(args.output, cached)
+    embed_cached_values(args.output, {1: cached, 3: cached_shared})
 
     print("EXCEL COMPLETE: {}".format(args.output))
     if any(t["remarks"] for t in teams):
