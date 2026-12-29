@@ -12,8 +12,8 @@ import pandas as pd
 from openpyxl import load_workbook
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CREATE = REPO_ROOT / "create-setlist" / "scripts" / "generate_setlist.py"
-EXPORT = REPO_ROOT / "export-setlist-excel" / "scripts" / "export_excel.py"
+CREATE = REPO_ROOT / "skills" / "create-setlist" / "scripts" / "generate_setlist.py"
+EXPORT = REPO_ROOT / "skills" / "export-setlist-excel" / "scripts" / "export_excel.py"
 DURATIONS = json.dumps({"=F!DL": 90, "B": 60, "C": 90})
 
 

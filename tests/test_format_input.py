@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "format-setlist-input" / "scripts" / "format_input.py"
+SCRIPT_PATH = REPO_ROOT / "skills" / "format-setlist-input" / "scripts" / "format_input.py"
 
 
 def _load_module():

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "create-setlist" / "scripts" / "generate_setlist.py"
+SCRIPT_PATH = REPO_ROOT / "skills" / "create-setlist" / "scripts" / "generate_setlist.py"
 
 
 def _load_module():

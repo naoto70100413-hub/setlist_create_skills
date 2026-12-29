@@ -33,9 +33,31 @@ create-setlist の結果データを、固定フォーマットの Excel に書�
 
 ## インストール
 
+### プラグインとして追加する（推奨）
+
+このリポジトリには `.claude-plugin/plugin.json` があり、3スキルをまとめた1つの
+プラグインとして配布できる。Claude Codeでは次のいずれかで追加する。
+
+```bash
+claude plugin validate .               # 事前チェック（任意）
+claude --plugin-dir .                  # ローカルで試す
+```
+
+claude.ai でプラグインとして追加する場合は、このリポジトリ全体を1つの
+トップレベルフォルダに入れたzip（`.claude-plugin/plugin.json` を含む）を作成して
+アップロードする。
+
+```bash
+mkdir -p /tmp/setlist-create-skills
+git archive HEAD | tar -x -C /tmp/setlist-create-skills
+cd /tmp && zip -r setlist-create-skills.zip setlist-create-skills
+```
+
+### スキル単体を `~/.claude/skills/` に置く場合
+
 ```bash
 mkdir -p ~/.claude/skills
-cp -r format-setlist-input create-setlist export-setlist-excel ~/.claude/skills/
+cp -r skills/format-setlist-input skills/create-setlist skills/export-setlist-excel ~/.claude/skills/
 ```
 
 ## テスト

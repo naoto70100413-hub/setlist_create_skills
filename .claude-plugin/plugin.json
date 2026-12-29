@@ -1,0 +1,10 @@
+{
+  "name": "setlist-create-skills",
+  "displayName": "Setlist Create Skills",
+  "description": "ダンスイベントの申込整形・出演順/タイムテーブル作成・Excel出力を行うスキル集",
+  "version": "1.0.0",
+  "author": {
+    "name": "naoto70100413-hub"
+  },
+  "repository": "https://github.com/naoto70100413-hub/setlist_create_skills"
+}
