@@ -910,7 +910,7 @@ def check_known_teams(option, data, team_names):
 #
 # Excelへの書き出しは export-setlist-excel スキルが担当する。ここで出力するJSONが
 # 両スキルの受け渡し形式なので、項目を変える場合は RESULT_VERSION を上げて両方直すこと。
-RESULT_VERSION = 1
+RESULT_VERSION = 2
 
 def fmt_time(dt): return dt.strftime("%H:%M:%S")
 
@@ -946,7 +946,10 @@ def build_result(schedule, teams, conflicts, song_pairs, artist_pairs, remarks, 
             gap = position_gap(ordered, a, b)
             similarity_checks.append({"kind": kind, "team_a": a, "team_b": b, "gap": gap,
                                       "ok": gap >= MIN_SIMILARITY_GAP})
-    return {"version": RESULT_VERSION, "teams": out, "shared_checks": shared_checks,
+    # Excel側で開始時間を数式にするための前提（calc_schedule と同じ規則）
+    timing = {"event_start": out[0]["start"] if out else None,
+              "break_min": MIN_BREAK_MINUTES, "round_min": 5}
+    return {"version": RESULT_VERSION, "timing": timing, "teams": out, "shared_checks": shared_checks,
             "similarity_checks": similarity_checks, "pref_checks": pref_checks}
 
 # ── Main ─────────────────────────────────────────────────────────────────────

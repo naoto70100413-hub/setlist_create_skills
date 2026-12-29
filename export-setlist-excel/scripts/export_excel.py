@@ -3,16 +3,17 @@
 """create-setlist が出力した結果データ(JSON)を、固定フォーマットのExcelに書き出す。
 
 出演順・時刻・制約の判定は行わない（すべて結果データの値をそのまま載せる）。
+開始時間だけは、手動で行を入れ替えても追従するよう同じ規則の数式で書き込む。
 判定を両方のスキルに持たせると、基準がずれて食い違う恐れがあるため。
 """
-import argparse, json, sys
+import argparse, json, os, re, sys, zipfile
 from datetime import timedelta
 from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-SUPPORTED_VERSION = 1
+SUPPORTED_VERSION = 2
 
 def load_result(path):
     try:
@@ -60,6 +61,8 @@ THIN        = Side(style="thin", color="CCCCCC")
 BASE_HEADERS    = ["受付番号","出演順","ブロック内番号","出演開始時間","チーム名","曲名","アーティスト名","出演時間","入りはけ時間"]
 BASE_COL_WIDTHS = [10, 9, 13, 16, 18, 22, 18, 11, 13]
 TEAM_COL        = BASE_HEADERS.index("チーム名") + 1
+START_COL       = BASE_HEADERS.index("出演開始時間") + 1
+DURATION_COLS   = [BASE_HEADERS.index(h) + 1 for h in ("出演時間", "入りはけ時間")]
 REMARK_WIDTH    = 55
 REMARK_SEP      = " / "
 
@@ -86,7 +89,63 @@ def apply_hdr(ws, row_idx, fill, font, headers):
         c.alignment = Alignment(horizontal="center", vertical="center")
         c.border = bdr()
 
+# 開始時間の数式。全行が同一の内容で、常に「今いる行の1つ上」を INDIRECT で参照する。
+# =D2+H2+I2 のような直接参照だと、行を切り取って移動したときに参照先も一緒に動いて
+# 時刻が崩れるため使わない。出演時間・入りはけ時間は "3:12" という文字列のまま扱う
+# （時刻型にすると、手入力した 3:12 が3時間12分と解釈されるため）。
+SETTINGS_SHEET = "設定"
+
+def _end_of(offset):
+    """offset 行上のチームの「開始+出演時間+入りはけ時間」を表す数式の断片。"""
+    return ('INDIRECT("D"&ROW()-{0})+TIMEVALUE("0:"&INDIRECT("H"&ROW()-{0}))'
+            '+TIMEVALUE("0:"&INDIRECT("I"&ROW()-{0}))').format(offset)
+
+START_FORMULA = (
+    '=IF(ROW()=2,{s}!$B$1,'
+    'IF(INDIRECT("A"&ROW()-1)="受付番号",'
+    # ブロックの先頭: 見出し行を飛ばして2行上から計算し、休憩後に5分単位へ切り上げる。
+    # 秒の整数に丸めてから切り上げないと、小数誤差で5分余計に進むことがある
+    'CEILING(ROUND(({e2})*86400,0)+{s}!$B$2*60,{s}!$B$3*60)/86400,'
+    '{e1}))').format(s=SETTINGS_SHEET, e1=_end_of(1), e2=_end_of(2))
+
+def day_fraction(hms):
+    h, m, s = map(int, hms.split(":"))
+    return (h * 3600 + m * 60 + s) / 86400
+
+def write_settings(ws, timing):
+    rows = [("イベント開始時間", day_fraction(timing["event_start"]), "変えると全チームの開始時間が変わる"),
+            ("ブロック間の最低休憩（分）", timing["break_min"], ""),
+            ("ブロック開始の切り上げ単位（分）", timing["round_min"], "")]
+    for r, values in enumerate(rows, 1):
+        for col, v in enumerate(values, 1):
+            c = ws.cell(r, col, v or None)
+            c.font = Font(name="Arial", size=10); c.border = bdr()
+            c.alignment = Alignment(horizontal="center" if col == 2 else "left", vertical="center")
+    ws["B1"].number_format = "hh:mm:ss"
+    for col, w in zip("ABC", (32, 14, 38)):
+        ws.column_dimensions[col].width = w
+
+def embed_cached_values(path, values):
+    """数式セルに計算結果を書き込む。openpyxl は計算結果を保存しないため、これが無いと
+    スマホやプレビュー等、再計算しないアプリで開始時間が空欄になる。"""
+    tmp = str(path) + ".tmp"
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            body = src.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                text, n = re.subn(
+                    r'(<c r="(D\d+)"[^>]*><f>[^<]*</f>)<v\s*(?:/>|></v>)',
+                    lambda m: "{}<v>{!r}</v>".format(m.group(1), values[m.group(2)]),
+                    body.decode("utf-8"))
+                if n != len(values):
+                    raise RuntimeError("開始時間の計算結果を埋め込めませんでした（{}/{}件）".format(n, len(values)))
+                body = text.encode("utf-8")
+            dst.writestr(item, body)
+    os.replace(tmp, path)
+
 def write_setlist(ws, teams):
+    """セットリストを書き込み、開始時間セルの {番地: 計算結果} を返す。"""
+    cached = {}
     max_shared = max((len(t["shared_teams"]) for t in teams), default=0)
     if max_shared == 0:
         shared_headers = ["掛け持ちチーム"]
@@ -114,6 +173,11 @@ def write_setlist(ws, teams):
                   + [REMARK_SEP.join(r["text"] for r in t["remarks"]) or None])
         ri = ws.max_row
         neutralize_formula_cells(ws, ri, len(headers))
+        start = ws.cell(ri, START_COL, START_FORMULA)
+        start.number_format = "hh:mm:ss"
+        cached[start.coordinate] = day_fraction(t["start"])
+        for col in DURATION_COLS:   # 手入力した 3:12 も文字列のまま保つ
+            ws.cell(ri, col).number_format = "@"
         # 制約違反(warn)があるチームだけ黄色で強調し、それ以外は1行おきの薄い灰色
         if any(r["severity"] == "warn" for r in t["remarks"]): fill = WARN_FILL
         else: fill = ALT_FILL if t["order"] % 2 == 0 else None
@@ -128,6 +192,7 @@ def write_setlist(ws, teams):
     for i, w in enumerate(col_widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.row_dimensions[1].height = 18
+    return cached
 
 def write_check(ws, checks):
     hdrs = ["チームA","チームB","実際の間隔","必要間隔","判定"]
@@ -219,14 +284,16 @@ def main():
 
     wb = Workbook()
     ws = wb.active; ws.title = "セットリスト"
-    write_setlist(ws, teams)
+    cached = write_setlist(ws, teams)
     write_check(wb.create_sheet("掛け持ちチェック"), data["shared_checks"])
     if args.detail_sheets and data["similarity_checks"]:
         write_similarity_check(wb.create_sheet("曲・アーティスト重複チェック"), data["similarity_checks"])
     if args.detail_sheets and data["pref_checks"]:
         write_pref_check(wb.create_sheet("希望時間帯チェック"), data["pref_checks"])
+    write_settings(wb.create_sheet(SETTINGS_SHEET), data["timing"])
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     wb.save(args.output)
+    embed_cached_values(args.output, cached)
 
     print("EXCEL COMPLETE: {}".format(args.output))
     if any(t["remarks"] for t in teams):
