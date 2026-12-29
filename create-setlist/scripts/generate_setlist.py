@@ -512,7 +512,9 @@ def _cpsat_build_and_solve(teams, durations, conflicts, n_blocks, break_sec,
         diff = model.NewIntVar(-horizon, horizon, "diff_{}_{}".format(a, b))
         model.Add(diff == start_of_team[ia] - start_of_team[ib])
         gap = model.NewIntVar(0, horizon, "gap_{}_{}".format(a, b))
-        model.AddAbsEquality(gap, diff)
+        # real_gap（出力時の判定）と同じく「先の出番の終了〜後の出番の開始」で測る。
+        # 開始同士の差で測ると1曲分だけ甘くなり、40分未満の配置を許してしまう。
+        model.AddMaxEquality(gap, [diff - dur_list[ib], -diff - dur_list[ia]])
         gap_vars.append(gap)
         if hard_min_shared_gap:
             model.Add(gap >= MIN_SHARED_GAP_SEC)

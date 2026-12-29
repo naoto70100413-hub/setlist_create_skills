@@ -270,6 +270,22 @@ class RemarkTest(unittest.TestCase):
         self.assertEqual(order[2], "A")  # 5分間隔なので 14:40 開始の3番目のみ可
 
 
+@unittest.skipUnless(gs.HAS_ORTOOLS, "ortools が必要")
+class CpsatSharedGapTest(unittest.TestCase):
+    def test_hard_gap_is_measured_from_end_to_start(self):
+        # A,Bの間に4組: 開始同士の差は2450秒(40分超)だが、実際の空きは1990秒しかない
+        names = list("ABCDEF")
+        durations = dict.fromkeys(names, 460)
+        teams = [{"name": x, "preferred_time": None} for x in names]
+        pair = {frozenset("AB")}
+        common = (teams, durations, pair, 1, 0, set(), set(), {}, datetime(1900, 1, 1, 10, 0), 5, 4)
+        order, _ = gs._cpsat_build_and_solve(*common, True, False, False, False)
+        self.assertIsNone(order)
+        durations = dict.fromkeys(names, 600)  # 両端に置けば 4*600+5*30=2550秒空く
+        order, _ = gs._cpsat_build_and_solve(teams, durations, *common[2:], True, False, False, False)
+        self.assertEqual({order[0], order[-1]}, {"A", "B"})
+
+
 class CliIntegrationTest(unittest.TestCase):
     """実際にスクリプトをサブプロセスで実行し、CLI全体の挙動を検証する。"""
 
