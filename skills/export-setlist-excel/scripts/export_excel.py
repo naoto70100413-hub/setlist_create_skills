@@ -315,7 +315,7 @@ def main():
     p.add_argument("--resolved", default="",
                    help='希望を確認し終え、「自動判定できていないため要確認」を外すチーム。例: \'["TEAM_A"]\'')
     p.add_argument("--detail-sheets", action="store_true",
-                   help="曲・アーティスト重複チェックと希望時間帯チェックのシートも出力する（検証用）。")
+                   help="曲・アーティスト重複チェックのシートも出力する（検証用）。")
     args = p.parse_args()
 
     data = load_result(args.input)
@@ -332,10 +332,10 @@ def main():
     cached = write_setlist(ws, teams)
     write_check(wb.create_sheet("掛け持ちチェック"), data["shared_checks"])
     write_shared(wb.create_sheet("共有用"), teams)
+    if data["pref_checks"]:
+        write_pref_check(wb.create_sheet("希望時間帯チェック"), data["pref_checks"])
     if args.detail_sheets and data["similarity_checks"]:
         write_similarity_check(wb.create_sheet("曲・アーティスト重複チェック"), data["similarity_checks"])
-    if args.detail_sheets and data["pref_checks"]:
-        write_pref_check(wb.create_sheet("希望時間帯チェック"), data["pref_checks"])
     write_settings(wb.create_sheet(SETTINGS_SHEET), data["timing"])
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     wb.save(args.output)

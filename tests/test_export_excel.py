@@ -52,7 +52,8 @@ class ExportTest(unittest.TestCase):
 
     def test_fixed_format(self):
         wb = self.export("--notes", json.dumps({"C": ["曲未確定"]}))
-        self.assertEqual(wb.sheetnames, ["セットリスト", "掛け持ちチェック", "共有用", "設定"])
+        self.assertEqual(wb.sheetnames,
+                         ["セットリスト", "掛け持ちチェック", "共有用", "希望時間帯チェック", "設定"])
         ws = wb["セットリスト"]
         headers = ["受付番号", "出演順", "ブロック内番号", "出演開始時間", "チーム名", "曲名",
                    "アーティスト名", "出演時間", "入りはけ時間", "掛け持ちチーム1", "備考"]
@@ -116,7 +117,41 @@ class ExportTest(unittest.TestCase):
         self.assertIn("制約違反", r.stderr)
 
     def test_detail_sheets(self):
-        self.assertIn("希望時間帯チェック", self.export("--detail-sheets").sheetnames)
+        # このテストのデータには曲・アーティストの重複が無いため、--detail-sheets を
+        # 付けても増えない（希望時間帯チェックは --detail-sheets 無しでも常に出る）
+        self.assertEqual(self.export("--detail-sheets").sheetnames, self.export().sheetnames)
+
+    def test_pref_check_sheet(self):
+        wb = self.export("--notes", json.dumps({"C": ["曲未確定"]}))
+        ws = wb["希望時間帯チェック"]
+        headers = ["チーム名", "希望時間帯（原文）", "解釈した制約", "実際の結果", "判定"]
+        self.assertEqual([c.value for c in ws[1]], headers)
+        # "=F!DL" は「前半」希望で、3チーム2ブロック中1部1番目に配置されるのでOK
+        self.assertEqual([c.value for c in ws[2]],
+                         ["=F!DL", "前半", "前半希望", "10:00-10:01、1部の1番目・全体1/3", "OK"])
+
+    def test_pref_check_sheet_block_mismatch_shows_gap(self):
+        songs = self.dir / "songs2.csv"
+        pd.DataFrame({
+            "受付番号": ["10", "11"], "チーム名": ["X", "Y"],
+            "曲名": ["sx", "sy"], "アーティスト名": ["arx", "ary"],
+            "掛け持ちチーム": ["", ""], "希望時間帯": ["2部がいい", "特になし"],
+        }).to_csv(songs, index=False)
+        order = self.dir / "order2.json"
+        order.write_text(json.dumps(["X", "Y"]), encoding="utf-8")
+        result = self.dir / "result2.json"
+        r = run(CREATE, "--input", songs, "--start-time", "10:00", "--n-blocks", "2",
+                "--duration-overrides", json.dumps({"X": 60, "Y": 60}),
+                "--pref-overrides", json.dumps({"X": {"type": "block", "block": 2}}),
+                "--fixed-order-file", order, "--output", result)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = self.dir / "out2.xlsx"
+        r = run(EXPORT, "--input", result, "--output", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = [c.value for c in load_workbook(out)["希望時間帯チェック"][2]]
+        self.assertEqual(row[0], "X")
+        self.assertIn("希望2部より1部ズレ", row[3])
+        self.assertEqual(row[4], "要確認")
 
     def test_reordered_excel_round_trip(self):
         wb = self.export()

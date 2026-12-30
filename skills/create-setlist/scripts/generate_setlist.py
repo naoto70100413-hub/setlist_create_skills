@@ -877,6 +877,9 @@ def build_pref_checks(ordered, prefs, raw_pref_text, schedule, n_blocks):
             ok = i in last_ranks
         elif t == "block":
             ok = block + 1 == pref["block"]
+            if not ok:
+                detail += "（希望{}部より{}部ズレ）".format(
+                    pref["block"], abs(block + 1 - pref["block"]))
         else:
             miss = time_miss_sec(pref, start)
             ok = miss == 0
